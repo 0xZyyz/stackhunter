@@ -1,0 +1,99 @@
+# StackHunter plan
+
+Target: 2026 Volatility Plugin Contest (deadline 2026-12-31, aiming for ~2026-12-15).
+
+## Gap
+
+- Linux has `linux.pscallstack`; Windows has no call stack plugin.
+- Upstream PR #1816 ("Add Stack Plugin") only dumps raw stack bytes. A
+  reviewer asked for real call stacks and the author declined for lack of time.
+- Volatility 3 has no `.pdata` / `UNWIND_INFO` support at all.
+
+## Architecture
+
+```
+plugins/windows/
+├── callstack.py          # windows.callstack
+├── stackhunt.py          # windows.stackhunt (detections)
+└── stackhunter/
+    ├── context.py        # starting register state: trap frames, switch frames
+    ├── unwind.py         # x64 unwinder, no Volatility dependency
+    └── detectors/        # one module per detection
+tests/                    # unit tests + WinDbg golden comparisons
+samples/                  # memory sample build scripts
+```
+
+## Unwinder
+
+1. **Starting context.** User mode: the `_KTRAP_FRAME` directly below
+   `_KTHREAD.InitialStack`, falling back to `_KTHREAD.TrapFrame`. Kernel mode:
+   the switch frame at `_KTHREAD.KernelStack` for threads not on a CPU.
+2. **Per frame.** Map RIP to its module, binary-search `RUNTIME_FUNCTION`
+   entries, apply `UNWIND_INFO` codes (`PUSH_NONVOL`, `ALLOC_*`, `SET_FPREG`,
+   `SAVE_NONVOL[_FAR]`, `SAVE_XMM128[_FAR]`, `PUSH_MACHFRAME`), follow chained
+   entries. No entry means a leaf function: return address is `[RSP]`.
+3. **Kernel to user.** Cross at `KiSystemCall64` through the trap frame.
+4. **Fallback.** When `.pdata` is paged out, scan for call-preceded return
+   addresses and mark those frames `confidence=heuristic`.
+5. **Cache** parsed `.pdata` by (module base, timestamp) so shared DLLs are
+   parsed once per image.
+
+## Detections (`windows.stackhunt`)
+
+| ID | Detection | Catches |
+|---|---|---|
+| SH01 | Frame returns into unbacked (non-image) memory | Shellcode, reflective loading |
+| SH02 | Sleeping thread with timer/`NtContinue`/`Wait*` frames leading to non-executable private memory | Ekko, Foliage, sleep masks |
+| SH03 | Return address not preceded by a `call`, or unwind data inconsistent with the stack | ThreadStackSpoofer, SilentMoonwalk |
+| SH04 | Syscall issued from outside `ntdll`/`win32u` | Direct and indirect syscalls |
+| SH05 | Truncated or impossible stack (no `RtlUserThreadStart` root) | Stack truncation, thread hijacking |
+| SH06 | Start address and stack contents disagree | Module impersonation |
+
+## Validation
+
+Take a full kernel crash dump of a lab VM (NotMyFault or `.dump /f`).
+Volatility reads crash dumps natively, so WinDbg and StackHunter analyse the
+same file. Script `!process 0 1f` and diff every thread's frames. Target: at
+least 95% frame agreement on x64 user stacks, published in the write-up.
+Detections must produce zero high-severity hits on the clean baseline.
+
+## Samples
+
+Windows 11 24H2 primary, Windows 10 22H2 secondary. All built from public
+open-source tooling inside isolated lab VMs.
+
+| ID | Sample |
+|---|---|
+| S0 | Clean baseline |
+| S1 | Ekko |
+| S2 | Foliage |
+| S3 | Havoc demon with sleep obfuscation |
+| S4 | ThreadStackSpoofer |
+| S5 | SilentMoonwalk |
+| S6 | SysWhispers-style direct syscalls |
+
+## Milestones
+
+| Dates | Milestone |
+|---|---|
+| Oct 30 – Nov 2 | **M0** lab VMs, first crash dump, WinDbg diff pipeline, request CLA |
+| Nov 3 – 16 | **M1** unwinder + x64 user stacks, ≥95% WinDbg agreement |
+| Nov 17 – 23 | **M2** kernel stacks, kernel→user transition, symbols, renderers |
+| Nov 24 – Dec 7 | **M3** SH01–SH06, malicious samples, zero FPs on baseline |
+| Dec 8 – 14 | **M4** write-up, docs, demo |
+| ~Dec 15 | Submit |
+| Stretch | WoW64 stacks, upstream PR building on #1816 |
+
+## Progress log
+
+### 2026-10-31: thread context recovery
+
+`windows.callstack` v0.1 recovers the saved user-mode RIP/RSP/RBP of each
+thread. Smoke test on a Windows 10 19041 x64 image (1111 threads, 3.7 s):
+
+- 851 contexts recovered, all from the trap frame below `InitialStack`.
+- 828 RIPs sit on a syscall return (`ntdll`/`win32u` stub + 0x14).
+- 8 are suspended threads parked at the same initial `ntdll` address.
+- 15 are WoW64 threads (OneDrive) stopped in `wow64cpu` below 4 GB.
+- Unrecovered: System (124), terminated (100), and kernel-only threads of the
+  `MemCompression` and `Registry` minimal processes (+2 others).

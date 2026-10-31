@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Memory images and dumps never go in the repo
+*.raw
+*.mem
+*.vmem
+*.vmsn
+*.dmp
+*.lime
+*.elf
+*.zip
+*.7z
+samples/out/
