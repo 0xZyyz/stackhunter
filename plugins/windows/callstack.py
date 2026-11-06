@@ -2,8 +2,9 @@
 # which is available at https://www.volatilityfoundation.org/license/vsl-v1.0
 #
 
+import bisect
 import logging
-from typing import List
+from typing import List, Optional, Tuple
 
 from volatility3.framework import exceptions, interfaces, renderers
 from volatility3.framework.configuration import requirements
@@ -11,15 +12,32 @@ from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
 from volatility3.plugins.windows import pslist, threads
 from volatility3.plugins.windows.stackhunter import context as thread_context
+from volatility3.plugins.windows.stackhunter import unwind
 
 vollog = logging.getLogger(__name__)
 
 
+class _ModuleMap:
+    """Sorted [base, end) ranges of a process's modules for O(log n) lookup."""
+
+    def __init__(self, entries: List[Tuple[int, int, str]]):
+        self._ranges = sorted(entries)
+        self._starts = [base for base, _end, _name in self._ranges]
+
+    def find(self, addr: int) -> Optional[Tuple[int, int, str]]:
+        i = bisect.bisect_right(self._starts, addr) - 1
+        if 0 <= i < len(self._ranges):
+            base, end, name = self._ranges[i]
+            if base <= addr < end:
+                return base, end, name
+        return None
+
+
 class CallStack(interfaces.plugins.PluginInterface):
-    """Recovers the call stack of each process thread"""
+    """Unwinds and symbolizes the x64 call stack of each process thread."""
 
     _required_framework_version = (2, 4, 0)
-    _version = (0, 1, 0)
+    _version = (0, 2, 0)
 
     @classmethod
     def get_requirements(cls) -> List[interfaces.configuration.RequirementInterface]:
@@ -35,6 +53,12 @@ class CallStack(interfaces.plugins.PluginInterface):
                 element_type=int,
                 optional=True,
             ),
+            requirements.IntRequirement(
+                name="max-frames",
+                description="Maximum number of frames to unwind per thread",
+                default=256,
+                optional=True,
+            ),
             requirements.VersionRequirement(
                 name="pslist", component=pslist.PsList, version=(3, 0, 0)
             ),
@@ -44,19 +68,44 @@ class CallStack(interfaces.plugins.PluginInterface):
         ]
 
     @staticmethod
-    def _enum_name(kernel, enum_name: str, value: int) -> str:
+    def _build_module_map(proc) -> _ModuleMap:
+        entries: List[Tuple[int, int, str]] = []
         try:
-            return kernel.get_enumeration(enum_name).lookup(value)
-        except (exceptions.SymbolError, ValueError):
-            return str(value)
+            mods = proc.load_order_modules()
+        except exceptions.InvalidAddressException:
+            return _ModuleMap(entries)
+        for mod in mods:
+            try:
+                base = int(mod.DllBase)
+                size = int(mod.SizeOfImage)
+                name = mod.BaseDllName.get_string()
+            except (exceptions.InvalidAddressException, ValueError):
+                continue
+            if base and size:
+                entries.append((base, base + size, name))
+        return _ModuleMap(entries)
+
+    @staticmethod
+    def _symbolize(modmap: _ModuleMap, rip: int) -> Tuple[str, str]:
+        """Map an address to (module, 'module+0xoffset').
+
+        Function-name resolution via PDBs is a later milestone; module+offset
+        is always available and unambiguous.
+        """
+        hit = modmap.find(rip)
+        if hit is None:
+            return "UNKNOWN", f"{rip:#x}"
+        base, _end, name = hit
+        return name, f"{name}+{rip - base:#x}"
 
     def _generator(self):
-        kernel = self.context.modules[self.config["kernel"]]
+        kernel_name = self.config["kernel"]
         filter_func = pslist.PsList.create_pid_filter(self.config.get("pid", None))
+        max_frames = self.config.get("max-frames", 256)
 
         for proc in pslist.PsList.list_processes(
             context=self.context,
-            kernel_module_name=self.config["kernel"],
+            kernel_module_name=kernel_name,
             filter_func=filter_func,
         ):
             try:
@@ -65,19 +114,30 @@ class CallStack(interfaces.plugins.PluginInterface):
             except exceptions.InvalidAddressException:
                 continue
 
+            try:
+                proc_layer_name = proc.add_process_layer()
+            except exceptions.InvalidAddressException:
+                continue
+            proc_layer = self.context.layers[proc_layer_name]
+            modmap = self._build_module_map(proc)
+
+            def read_mem(addr, size, _layer=proc_layer):
+                try:
+                    return _layer.read(addr, size)
+                except exceptions.InvalidAddressException:
+                    return None
+
+            def resolve_module(addr, _m=modmap):
+                hit = _m.find(addr)
+                return hit[0] if hit else None
+
             for thread in threads.Threads.list_threads(
-                self.context, self.config["kernel"], proc
+                self.context, kernel_name, proc
             ):
                 try:
                     tid = int(thread.Cid.UniqueThread)
-                    state = self._enum_name(
-                        kernel, "_KTHREAD_STATE", thread.Tcb.State
-                    )
-                    wait_reason = self._enum_name(
-                        kernel, "_KWAIT_REASON", thread.Tcb.WaitReason
-                    )
                     ctx = thread_context.get_user_context(
-                        self.context, self.config["kernel"], thread
+                        self.context, kernel_name, thread
                     )
                 except exceptions.InvalidAddressException:
                     continue
@@ -89,32 +149,39 @@ class CallStack(interfaces.plugins.PluginInterface):
                             pid,
                             proc_name,
                             tid,
-                            state,
-                            wait_reason,
                             renderers.NotAvailableValue(),
                             renderers.NotAvailableValue(),
                             renderers.NotAvailableValue(),
-                            renderers.NotAvailableValue(),
+                            "<no user context>",
                             renderers.NotAvailableValue(),
                         ),
                     )
                     continue
 
-                yield (
-                    0,
-                    (
-                        pid,
-                        proc_name,
-                        tid,
-                        state,
-                        wait_reason,
-                        format_hints.Hex(ctx.rip),
-                        format_hints.Hex(ctx.rsp),
-                        format_hints.Hex(ctx.rbp),
-                        ctx.source.value,
-                        ctx.stale,
-                    ),
-                )
+                for i, frame in enumerate(
+                    unwind.unwind_stack(
+                        resolve_module,
+                        read_mem,
+                        ctx.rip,
+                        ctx.rsp,
+                        ctx.rbp,
+                        max_frames=max_frames,
+                    )
+                ):
+                    module, symbol = self._symbolize(modmap, frame.rip)
+                    yield (
+                        0,
+                        (
+                            pid,
+                            proc_name,
+                            tid,
+                            i,
+                            format_hints.Hex(frame.rip),
+                            format_hints.Hex(frame.rsp),
+                            module,
+                            symbol,
+                        ),
+                    )
 
     def run(self):
         return renderers.TreeGrid(
@@ -122,13 +189,11 @@ class CallStack(interfaces.plugins.PluginInterface):
                 ("PID", int),
                 ("Process", str),
                 ("TID", int),
-                ("State", str),
-                ("WaitReason", str),
+                ("Frame", int),
                 ("Rip", format_hints.Hex),
                 ("Rsp", format_hints.Hex),
-                ("Rbp", format_hints.Hex),
-                ("ContextSource", str),
-                ("Stale", bool),
+                ("Module", str),
+                ("Symbol", str),
             ],
             self._generator(),
         )

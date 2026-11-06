@@ -97,3 +97,27 @@ thread. Smoke test on a Windows 10 19041 x64 image (1111 threads, 3.7 s):
 - 15 are WoW64 threads (OneDrive) stopped in `wow64cpu` below 4 GB.
 - Unrecovered: System (124), terminated (100), and kernel-only threads of the
   `MemCompression` and `Registry` minimal processes (+2 others).
+
+### 2026-11-06: x64 unwinder + symbolized stack walk
+
+Added `stackhunter/unwind.py` — a Volatility-independent x64 table unwinder:
+`.pdata` exception-directory lookup, full `UNWIND_INFO` opcode replay
+(`PUSH_NONVOL`, `ALLOC_SMALL/LARGE`, `SET_FPREG`, `SAVE_NONVOL[_FAR]`,
+`SAVE_XMM128[_FAR]`, `PUSH_MACHFRAME`), chained-info recursion, and leaf
+handling. Reads through a `read_mem` callback and resolves modules through a
+`resolve_module` callback, so it unit-tests with no dump: `tests/test_unwind.py`
+builds a synthetic PE + `.pdata` + `UNWIND_INFO` + stack (5/5 passing).
+
+`windows.callstack` v0.2 wires it in: per-process module map (bisect over PEB
+loader ranges), process-layer `read_mem`, and module+offset symbolization. Now
+emits one row per frame (PID, Process, TID, Frame, Rip, Rsp, Module, Symbol).
+
+Live run on the Win10 19041 image (powershell.exe, pid 3144): top frames
+correct (ntdll wait stub -> KERNELBASE -> KERNEL32 thread-start thunk), module
+symbolization working across ntdll/KERNELBASE/KERNEL32/win32u/USER32.
+
+Known gaps (next, need WinDbg ground truth to tune):
+- Some stacks stop short or show one garbage frame when a function's `.pdata`
+  page is paged out -> implement the call-preceded-return heuristic fallback
+  (PLAN "Unwinder" step 4) with `confidence=heuristic`.
+- Function-name symbols (PDBs), kernel stacks + kernel->user transition.
