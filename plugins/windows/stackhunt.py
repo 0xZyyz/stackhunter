@@ -86,7 +86,10 @@ class _ProcContext:
             protect_values = vadinfo.VadInfo.protect_values(
                 context, kernel.layer_name, kernel.symbol_table_name
             )
-        except Exception:
+        except Exception as exc:
+            # Fail loudly: if this lookup breaks, every region looks
+            # non-executable and the unbacked-code rules silently stop firing.
+            vollog.warning(f"VAD protection lookup failed, SH01/SH02/SH06 disabled: {exc}")
             protect_values = None
         try:
             root = proc.get_vad_root()
@@ -113,6 +116,10 @@ class _ProcContext:
                 out.append((start, end, (backed, executable)))
         except (exceptions.InvalidAddressException, AttributeError):
             pass
+        unbacked = sum(1 for _s, _e, (b, x) in out if x and not b)
+        vollog.debug(
+            f"VADs: {len(out)} total, {unbacked} executable and not file-backed"
+        )
         return out
 
     # --- predicates handed to the detection rules ------------------------- #

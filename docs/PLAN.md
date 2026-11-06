@@ -150,8 +150,35 @@ Clean-baseline result (whole image, default rules): **224 findings -> 1, and
 remainder is SH05 on RuntimeBroker at 0x373221345c73656e - ASCII stack text
 misread as a frame, i.e. an unwinder artifact.
 
+Cross-checked against upstream `windows.malfind` on the same clean image, which
+is the closest existing plugin and the natural comparison for the write-up:
+
+| | malfind | windows.stackhunt |
+|---|---|---|
+| Processes flagged | 5 (MsMpEng, powershell, SearchApp, OneDrive, smartscreen) | 0 |
+| Regions / findings | 294 regions | 0 HIGH |
+
+Every malfind hit is a legitimate RWX region (Defender's engine, .NET JIT).
+Positive control: for MsMpEng.exe, StackHunter's VAD classifier independently
+counts **5 executable, non-file-backed regions - exactly matching malfind's 5
+RWX regions**. So the rules are live; they decline to alert because *no thread's
+call stack returns into those regions*.
+
+That is the plugin's thesis in one measurement: malfind asks "is there
+suspicious memory?", StackHunter asks "is anything actually executing from it?"
+Requiring an execution path is what removes the false positives.
+
+`_vad_ranges` now logs a warning if the protection lookup fails, because a
+silent failure there would make every region look non-executable and quietly
+disable SH01/SH02/SH06 - which would look identical to a clean result.
+
 Still unproven: no malicious sample has been run through these rules yet, so
-true-positive rate is unmeasured. That needs the lab samples (S1-S6).
+the true-positive rate is unmeasured. Public corpora do not help here - the
+Volatility sample list has exactly one x64 Windows image (Win7 SP1, clean) and
+no x64 Windows malware images; Cridex/Shylock/R2D2/Zeus/Stuxnet are all XP x86
+and predate the techniques SH01-SH06 target. Candidate sources are the
+CyberDefenders Win10 x64 labs (Ramnit, Reveal - build 19041, QBot, RedLine) or
+the lab samples S1-S6.
 
 Known gaps (next, need WinDbg ground truth to tune):
 - Heuristic can admit occasional false frames on the .NET/JIT path (popped
