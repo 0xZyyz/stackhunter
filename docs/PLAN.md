@@ -207,6 +207,43 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
+### 2026-11-06: FIRST TRUE POSITIVE - sleeping Cobalt Strike beacon
+
+Zenodo attack6 (`cobaltstrike_process_inj_Hard`), Windows 10 x64 raw image.
+**SH01 and SH02 both fired on powershell.exe (pid 14484), thread 14704.**
+
+The recovered stack is the detection, in three frames:
+
+```
+0  ntdll.dll!ZwDelayExecution+0x14   exact   <- the sleep syscall
+1  KERNELBASE.dll!SleepEx+0x9e       exact   <- Sleep()
+2  0x12df42dce3b  UNKNOWN            exact   <- returns into RWX shellcode
+```
+
+That is the canonical sleeping beacon: shellcode calls Sleep(), so the return
+address on the stack points back into the shellcode itself. Frame 2 is `exact`
+confidence - recovered from unwind tables, not the heuristic scan.
+
+Independently corroborated: frame 2 lands inside 0x12df42d0000-0x12df4325fff,
+one of the two regions `windows.malfind` flags in that process. Two different
+methods, same memory.
+
+**Precision against the incumbent, whole image:**
+
+| | malfind | windows.stackhunt |
+|---|---|---|
+| Processes flagged | 4 | **1** |
+| Items to triage | 1273 regions | **2 findings** |
+| Noise | 220 regions in PhoneExperienceHost (.NET JIT), 163 in elastic-endpoint (EDR) | none |
+
+malfind answers "where is there suspicious memory?" and buries the beacon among
+383 benign JIT and EDR regions. StackHunter answers "what is executing from
+it?", and only the beacon has a thread sleeping inside it. Requiring an
+execution path is what removes the noise.
+
+Standing true-positive rate: **1 of 2 samples**. See the attack2 entry below for
+the miss, which is still unexplained.
+
 ### 2026-11-06: first true-positive test - FAILED, and why it matters
 
 Ran the rules against a known-malicious sample for the first time: the Zenodo
