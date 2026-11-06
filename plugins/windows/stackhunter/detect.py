@@ -1,0 +1,203 @@
+# This file is Copyright 2026 0xZyyz and licensed under the Volatility Software License 1.0
+# which is available at https://www.volatilityfoundation.org/license/vsl-v1.0
+#
+"""Forensic indicators computed over an unwound thread stack.
+
+Each rule takes already-recovered frames plus small predicate callbacks and
+yields Finding records. Keeping this free of Volatility imports means the rules
+are unit-testable against synthetic frames, and keeps the evidence logic
+separate from how the evidence was gathered.
+
+Predicates supplied by the caller:
+    is_image(addr)          -> inside a loaded module (image-backed)
+    is_unbacked_code(addr)  -> in a committed, executable, non-file-backed
+                               region. Executability matters: the stack and the
+                               heap are private too, but a return address can
+                               never legitimately point at them, so requiring
+                               EXECUTE is what separates real code from data.
+    call_preceded(addr)     -> the bytes before addr end in a CALL instruction
+    module_name(addr)       -> base name of the containing module, or None
+"""
+
+import collections
+
+Finding = collections.namedtuple("Finding", "rule severity frame address detail")
+
+# Modules that legitimately contain the user-mode side of a system call.
+# WoW64 processes reach the kernel through the thunk layer rather than ntdll
+# directly, so those modules are expected kernel-entry sites too.
+SYSCALL_MODULES = frozenset({
+    "ntdll.dll",
+    "win32u.dll",
+    "wow64.dll",
+    "wow64cpu.dll",
+    "wow64win.dll",
+    "wow64base.dll",
+})
+THREAD_ROOT_MODULE = "ntdll.dll"
+
+# Managed runtimes execute from private memory by design and routinely reach
+# return sites that are not preceded by a CALL (JIT helpers, tail calls), so
+# call-site rules would otherwise fire constantly inside them.
+MANAGED_MODULES = frozenset({"clr.dll", "coreclr.dll", "mscorwks.dll"})
+
+
+def unbacked_frames(frames, is_image, is_unbacked_code, call_preceded):
+    """SH01: a frame returns into executable memory with no backing image.
+
+    Legitimate return addresses live inside a mapped module. A return into a
+    private executable region means the code was written into memory at run
+    time. Requiring call_preceded keeps stale stack data from being counted as
+    a frame.
+
+    Managed processes also JIT into private executable memory, so hits inside a
+    .NET process still need triage rather than being treated as a verdict.
+    """
+    for i, frame in enumerate(frames):
+        if i == 0:
+            continue
+        rip = frame.rip
+        if not is_image(rip) and is_unbacked_code(rip) and call_preceded(rip):
+            yield Finding(
+                "SH01", "HIGH", i, rip,
+                "return target is executable private memory, not a mapped image",
+            )
+
+
+def sleeping_with_unbacked(frames, waiting, is_image, is_unbacked_code,
+                           call_preceded):
+    """SH02: a waiting thread whose chain passes through unbacked code.
+
+    A thread parked in a wait while part of its stack points at private
+    executable memory is the shape left by periodic-sleep implementations that
+    stay resident between wakeups.
+    """
+    if not waiting:
+        return
+    for i, frame in enumerate(frames):
+        if i == 0:
+            continue
+        rip = frame.rip
+        if not is_image(rip) and is_unbacked_code(rip) and call_preceded(rip):
+            yield Finding(
+                "SH02", "HIGH", i, rip,
+                "waiting thread with an executable private frame in its wait chain",
+            )
+            return
+
+
+def non_call_returns(frames, is_image, call_preceded, module_name):
+    """SH03: a table-recovered return address is not preceded by a CALL.
+
+    If unwind data says the caller returns to address X, the bytes before X
+    should be a CALL. Managed runtime modules are skipped because their JIT
+    helpers and tail calls legitimately break that assumption.
+
+    Reported LOW and gated behind run_all's ``include_experimental``: on a clean
+    Windows 10 image this rule produced 202 hits, many at page-aligned module
+    bases that are unwinder artifacts rather than real return addresses. It
+    stays off by default until the unwinder is validated frame-by-frame against
+    WinDbg; tail calls in native code are a further source of noise.
+    """
+    for i, frame in enumerate(frames):
+        if i == 0 or frame.trust != "exact":
+            continue
+        rip = frame.rip
+        if not is_image(rip):
+            continue
+        name = (module_name(rip) or "").lower()
+        if name in MANAGED_MODULES or name.endswith(".ni.dll"):
+            continue
+        if not call_preceded(rip):
+            yield Finding(
+                "SH03", "LOW", i, rip,
+                "return address is not preceded by a call instruction",
+            )
+
+
+def foreign_syscall(frames, waiting, is_image, module_name):
+    """SH04: kernel entry from outside ntdll/win32u.
+
+    For a thread blocked in a wait, the saved user RIP is the instruction after
+    the syscall that entered the kernel. On Windows that site lives in ntdll or
+    win32u; anywhere else means the syscall was issued directly by other code.
+    """
+    if not frames or not waiting:
+        return
+    rip = frames[0].rip
+    name = module_name(rip)
+    if name is None:
+        if not is_image(rip):
+            yield Finding(
+                "SH04", "HIGH", 0, rip,
+                "kernel entry from memory with no backing image",
+            )
+        return
+    if name.lower() not in SYSCALL_MODULES:
+        yield Finding(
+            "SH04", "HIGH", 0, rip,
+            f"kernel entry from {name}, not ntdll/win32u",
+        )
+
+
+def truncated_stack(frames, module_name, min_frames=3):
+    """SH05: the walk never reaches the ntdll thread root.
+
+    A complete user thread stack bottoms out in ntdll. A very short stack that
+    ends elsewhere suggests the chain was cut or never started there.
+    Conservative on purpose: unwind gaps also shorten stacks, so this is an
+    indicator to triage, not a verdict.
+    """
+    if not frames or len(frames) > min_frames:
+        return
+    last = frames[-1]
+    name = module_name(last.rip) or ""
+    if name.lower() != THREAD_ROOT_MODULE:
+        yield Finding(
+            "SH05", "MEDIUM", len(frames) - 1, last.rip,
+            f"stack of {len(frames)} frame(s) does not reach the ntdll root",
+        )
+
+
+def unbacked_start_address(start_address, is_image, is_unbacked_code):
+    """SH06: the thread's start address is in private executable memory.
+
+    Threads created by the loader start inside a mapped image. A start address
+    in a private executable region means the entry point was placed in memory
+    at run time. No call-site check here: an entry point is not a return.
+    """
+    if not start_address:
+        return
+    if not is_image(start_address) and is_unbacked_code(start_address):
+        yield Finding(
+            "SH06", "HIGH", -1, start_address,
+            "thread start address is executable private memory, not a mapped image",
+        )
+
+
+def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
+            call_preceded, module_name, include_experimental=False):
+    """Run every rule for one thread and return the findings, highest first.
+
+    ``include_experimental`` enables rules that are not yet quiet enough on a
+    clean image (currently SH03). Defaults off so a clean baseline stays clean.
+    """
+    findings = []
+    findings += list(
+        unbacked_frames(frames, is_image, is_unbacked_code, call_preceded)
+    )
+    findings += list(
+        sleeping_with_unbacked(
+            frames, waiting, is_image, is_unbacked_code, call_preceded
+        )
+    )
+    if include_experimental:
+        findings += list(
+            non_call_returns(frames, is_image, call_preceded, module_name)
+        )
+    findings += list(foreign_syscall(frames, waiting, is_image, module_name))
+    findings += list(truncated_stack(frames, module_name))
+    findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))
+    order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    findings.sort(key=lambda f: (order.get(f.severity, 9), f.rule, f.frame))
+    return findings

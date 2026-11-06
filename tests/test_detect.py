@@ -1,0 +1,158 @@
+# This file is Copyright 2026 0xZyyz and licensed under the Volatility Software License 1.0
+# which is available at https://www.volatilityfoundation.org/license/vsl-v1.0
+#
+"""Unit tests for the detection rules, using synthetic frames and predicates.
+
+Run: python tests/test_detect.py   (or: python -m pytest tests/test_detect.py)
+"""
+
+import os
+import sys
+
+sys.path.insert(
+    0,
+    os.path.join(os.path.dirname(__file__), "..", "plugins", "windows", "stackhunter"),
+)
+
+import detect  # noqa: E402
+import unwind  # noqa: E402
+
+IMAGE = 0x7FF800000000      # inside a "loaded module"
+PRIVATE = 0x1F0000000       # private, executable, non-image region
+EXEC_DATA = 0x1F0009000     # private but NOT executable (stack/heap)
+NTDLL = IMAGE + 0x1000
+
+
+def frame(rip, trust="exact"):
+    return unwind.Frame(rip, 0x1000, 0x2000, trust)
+
+
+def is_image(addr):
+    return addr >= IMAGE
+
+
+def is_unbacked_code(addr):
+    """Private AND executable. EXEC_DATA models private non-executable memory
+    (stack/heap), which must never be mistaken for a frame."""
+    return not is_image(addr) and addr != EXEC_DATA
+
+
+def module_name(addr):
+    return "ntdll.dll" if is_image(addr) else None
+
+
+def always_call(_addr):
+    return True
+
+
+def never_call(_addr):
+    return False
+
+
+def test_sh01_flags_private_return_target():
+    frames = [frame(NTDLL), frame(PRIVATE)]
+    hits = list(detect.unbacked_frames(frames, is_image, is_unbacked_code, always_call))
+    assert len(hits) == 1
+    assert hits[0].rule == "SH01" and hits[0].frame == 1
+    assert hits[0].address == PRIVATE
+
+
+def test_sh01_ignores_frame_zero():
+    """Frame 0 is the saved RIP, not a return address, so it is not a SH01."""
+    frames = [frame(PRIVATE)]
+    assert list(detect.unbacked_frames(frames, is_image, is_unbacked_code, always_call)) == []
+
+
+def test_sh02_requires_waiting_thread():
+    frames = [frame(NTDLL), frame(PRIVATE)]
+    assert list(detect.sleeping_with_unbacked(frames, False, is_image, is_unbacked_code, always_call)) == []
+    hits = list(detect.sleeping_with_unbacked(frames, True, is_image, is_unbacked_code, always_call))
+    assert len(hits) == 1 and hits[0].rule == "SH02"
+
+
+def test_sh03_flags_return_without_call():
+    frames = [frame(NTDLL), frame(IMAGE + 0x2000)]
+    assert list(detect.non_call_returns(frames, is_image, always_call, module_name)) == []
+    hits = list(detect.non_call_returns(frames, is_image, never_call, module_name))
+    assert len(hits) == 1 and hits[0].rule == "SH03"
+
+
+def test_sh03_skips_heuristic_frames():
+    """Heuristic frames are call-preceded by construction; only exact ones count."""
+    frames = [frame(NTDLL), frame(IMAGE + 0x2000, trust="heuristic")]
+    assert list(detect.non_call_returns(frames, is_image, never_call, module_name)) == []
+
+
+def test_sh04_flags_entry_outside_ntdll():
+    frames = [frame(NTDLL)]
+    assert list(detect.foreign_syscall(frames, True, is_image, module_name)) == []
+
+    def other_module(_addr):
+        return "other.dll"
+
+    hits = list(detect.foreign_syscall(frames, True, is_image, other_module))
+    assert len(hits) == 1 and hits[0].rule == "SH04"
+
+
+def test_sh04_flags_entry_from_unbacked_memory():
+    frames = [frame(PRIVATE)]
+    hits = list(detect.foreign_syscall(frames, True, is_image, module_name))
+    assert len(hits) == 1 and hits[0].rule == "SH04"
+
+
+def test_sh05_flags_short_stack_not_rooted_in_ntdll():
+    def kernel32(_addr):
+        return "KERNEL32.DLL"
+
+    hits = list(detect.truncated_stack([frame(IMAGE)], kernel32))
+    assert len(hits) == 1 and hits[0].rule == "SH05"
+    # Rooted in ntdll -> no finding.
+    assert list(detect.truncated_stack([frame(NTDLL)], module_name)) == []
+
+
+def test_sh06_flags_private_start_address():
+    assert list(detect.unbacked_start_address(NTDLL, is_image, is_unbacked_code)) == []
+    hits = list(detect.unbacked_start_address(PRIVATE, is_image, is_unbacked_code))
+    assert len(hits) == 1 and hits[0].rule == "SH06"
+
+
+def test_run_all_sorts_high_severity_first():
+    frames = [frame(NTDLL), frame(PRIVATE)]
+    findings = detect.run_all(
+        frames, True, PRIVATE, is_image, is_unbacked_code, always_call, module_name
+    )
+    assert findings, "expected findings"
+    assert findings[0].severity == "HIGH"
+    rules = {f.rule for f in findings}
+    assert {"SH01", "SH02", "SH06"} <= rules
+
+
+def test_sh01_ignores_non_executable_private_memory():
+    """Regression: stack/heap addresses are private but not code.
+
+    Before requiring EXECUTE, a clean baseline produced a flood of SH01 hits on
+    stack and heap pointers left behind in unwound frames.
+    """
+    frames = [frame(NTDLL), frame(EXEC_DATA)]
+    assert list(
+        detect.unbacked_frames(frames, is_image, is_unbacked_code, always_call)
+    ) == []
+
+
+def test_sh01_requires_call_preceded_target():
+    frames = [frame(NTDLL), frame(PRIVATE)]
+    assert list(
+        detect.unbacked_frames(frames, is_image, is_unbacked_code, never_call)
+    ) == []
+
+
+def _run_all():
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for t in tests:
+        t()
+        print(f"  ok  {t.__name__}")
+    print(f"\n{len(tests)} tests passed")
+
+
+if __name__ == "__main__":
+    _run_all()

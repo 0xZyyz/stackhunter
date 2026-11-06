@@ -123,6 +123,36 @@ now carry a `trust` field ("exact"/"heuristic"), surfaced as the `Confidence`
 column. Effect on the Win10 image: powershell thread 6648 went from ~2 frames
 to 25+, walking clr.dll/mscorlib.ni.dll.
 
+### 2026-11-06: detections (`windows.stackhunt`) + clean-baseline tuning
+
+Added `stackhunter/detect.py` (Volatility-independent rules over unwound
+frames, driven by predicate callbacks) and the `windows.stackhunt` plugin,
+which supplies those predicates from the process layer, the PEB loader module
+list and the VAD tree (file-backed vs private, plus VAD protection for
+EXECUTE). Rules SH01-SH06 implemented; 12 unit tests in `tests/test_detect.py`.
+
+Baseline tuning on the clean Win10 19041 image was the real work. Two
+correctness bugs surfaced only by running it:
+
+1. SH01/SH02/SH06 originally tested "private" memory. Stack and heap are
+   private too, so a clean image produced a flood of HIGH hits on stack/heap
+   pointers left in unwound frames. Fixed by requiring the region be
+   **executable** and the target **call-preceded**. Regression tests added.
+2. SH04 flagged every WoW64 thread: 32-bit processes legitimately enter the
+   kernel via wow64cpu/wow64win, not ntdll. Added those to the allow-list.
+
+SH03 (return not preceded by a call) produced 202 hits on the clean image, many
+at page-aligned module bases that are unwinder artifacts. Demoted to LOW and
+gated behind `--experimental`, off by default, pending WinDbg validation.
+
+Clean-baseline result (whole image, default rules): **224 findings -> 1, and
+21 HIGH -> 0**, meeting the "zero high-severity hits on baseline" gate. The one
+remainder is SH05 on RuntimeBroker at 0x373221345c73656e - ASCII stack text
+misread as a frame, i.e. an unwinder artifact.
+
+Still unproven: no malicious sample has been run through these rules yet, so
+true-positive rate is unmeasured. That needs the lab samples (S1-S6).
+
 Known gaps (next, need WinDbg ground truth to tune):
 - Heuristic can admit occasional false frames on the .NET/JIT path (popped
   managed data, returns into non-module JIT code shown as UNKNOWN). Tune
