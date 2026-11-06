@@ -115,7 +115,7 @@ def non_call_returns(frames, is_image, call_preceded, module_name):
             )
 
 
-def foreign_syscall(frames, waiting, is_image, module_name):
+def foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name):
     """SH04: kernel entry from outside ntdll/win32u.
 
     For a thread blocked in a wait, the saved user RIP is the instruction after
@@ -127,10 +127,15 @@ def foreign_syscall(frames, waiting, is_image, module_name):
     rip = frames[0].rip
     name = module_name(rip)
     if name is None:
-        if not is_image(rip):
+        # The address resolved to no named module. That is not itself
+        # suspicious: in a kernel crash dump most user memory is absent, so
+        # legitimate ntdll entries look unresolvable. Only report it when the
+        # VAD positively says the memory is private and executable - absence of
+        # evidence is not evidence of a foreign syscall.
+        if not is_image(rip) and is_unbacked_code(rip):
             yield Finding(
                 "SH04", "HIGH", 0, rip,
-                "kernel entry from memory with no backing image",
+                "kernel entry from executable private memory",
             )
         return
     if name.lower() not in SYSCALL_MODULES:
@@ -151,7 +156,12 @@ def truncated_stack(frames, module_name, min_frames=3):
     if not frames or len(frames) > min_frames:
         return
     last = frames[-1]
-    name = module_name(last.rip) or ""
+    name = module_name(last.rip)
+    if name is None:
+        # The final frame resolved to no named module, so the walk may simply
+        # have run out of readable memory. A short stack is only evidence of
+        # truncation when we could actually see where it ended.
+        return
     if name.lower() != THREAD_ROOT_MODULE:
         yield Finding(
             "SH05", "MEDIUM", len(frames) - 1, last.rip,
@@ -195,7 +205,9 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
         findings += list(
             non_call_returns(frames, is_image, call_preceded, module_name)
         )
-    findings += list(foreign_syscall(frames, waiting, is_image, module_name))
+    findings += list(
+        foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name)
+    )
     findings += list(truncated_stack(frames, module_name))
     findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))
     order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}

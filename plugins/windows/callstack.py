@@ -97,13 +97,20 @@ class CallStack(interfaces.plugins.PluginInterface):
             return _ModuleMap(entries)
         for mod in mods:
             try:
-                base = int(mod.DllBase)
+                base = canonical(int(mod.DllBase))
                 size = int(mod.SizeOfImage)
-                name = mod.BaseDllName.get_string()
-            except (exceptions.InvalidAddressException, ValueError):
+            except (exceptions.InvalidAddressException, ValueError, AttributeError):
                 continue
-            if base and size:
-                entries.append((base, base + size, name))
+            if not (base and size):
+                continue
+            # Keep the range even when the name string is paged out, otherwise
+            # the module's whole address space looks unbacked. Common in kernel
+            # crash dumps, which carry little user-mode memory.
+            try:
+                name = mod.BaseDllName.get_string() or "<unnamed>"
+            except (exceptions.InvalidAddressException, ValueError, AttributeError):
+                name = "<unnamed>"
+            entries.append((base, base + size, name))
         return _ModuleMap(entries)
 
     @staticmethod

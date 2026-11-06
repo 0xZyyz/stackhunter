@@ -42,6 +42,7 @@ class _ProcContext:
     def __init__(self, context, kernel_name, proc):
         self.ok = False
         self.layer = None
+        self.module_count = 0
         self.modules = _Ranges([])
         self.vads = _Ranges([])
         try:
@@ -49,7 +50,9 @@ class _ProcContext:
         except exceptions.InvalidAddressException:
             return
         self.layer = context.layers[layer_name]
-        self.modules = _Ranges(self._module_ranges(proc))
+        module_entries = self._module_ranges(proc)
+        self.module_count = len(module_entries)
+        self.modules = _Ranges(module_entries)
         self.vads = _Ranges(self._vad_ranges(context, kernel_name, proc))
         self.ok = True
 
@@ -64,11 +67,20 @@ class _ProcContext:
             try:
                 base = int(mod.DllBase)
                 size = int(mod.SizeOfImage)
-                name = mod.BaseDllName.get_string()
             except (exceptions.InvalidAddressException, ValueError, AttributeError):
                 continue
-            if base and size:
-                out.append((base, base + size - 1, (base, name)))
+            if not (base and size):
+                continue
+            # The name string can be paged out while the range stays valid -
+            # common in kernel crash dumps, which carry little user memory.
+            # Dropping the module would make its whole address range look
+            # unbacked and fire SH01/SH04 on every thread that touches it, so
+            # keep the range and leave the name unknown.
+            try:
+                name = mod.BaseDllName.get_string() or None
+            except (exceptions.InvalidAddressException, ValueError, AttributeError):
+                name = None
+            out.append((base, base + size - 1, (base, name)))
         return out
 
     @staticmethod
@@ -213,6 +225,14 @@ class StackHunt(interfaces.plugins.PluginInterface):
 
             pc = _ProcContext(self.context, kernel_name, proc)
             if not pc.ok:
+                continue
+            if not pc.module_count:
+                # No loaded-module list means no way to tell image-backed code
+                # from injected code, so every address would look unbacked.
+                # Report nothing rather than flag the whole process.
+                vollog.debug(
+                    f"pid {pid}: no module list available, skipping user-mode rules"
+                )
                 continue
 
             for thread in threads.Threads.list_threads(

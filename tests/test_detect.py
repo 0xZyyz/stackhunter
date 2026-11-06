@@ -85,18 +85,18 @@ def test_sh03_skips_heuristic_frames():
 
 def test_sh04_flags_entry_outside_ntdll():
     frames = [frame(NTDLL)]
-    assert list(detect.foreign_syscall(frames, True, is_image, module_name)) == []
+    assert list(detect.foreign_syscall(frames, True, is_image, is_unbacked_code, module_name)) == []
 
     def other_module(_addr):
         return "other.dll"
 
-    hits = list(detect.foreign_syscall(frames, True, is_image, other_module))
+    hits = list(detect.foreign_syscall(frames, True, is_image, is_unbacked_code, other_module))
     assert len(hits) == 1 and hits[0].rule == "SH04"
 
 
 def test_sh04_flags_entry_from_unbacked_memory():
     frames = [frame(PRIVATE)]
-    hits = list(detect.foreign_syscall(frames, True, is_image, module_name))
+    hits = list(detect.foreign_syscall(frames, True, is_image, is_unbacked_code, module_name))
     assert len(hits) == 1 and hits[0].rule == "SH04"
 
 
@@ -143,6 +143,22 @@ def test_sh01_requires_call_preceded_target():
     frames = [frame(NTDLL), frame(PRIVATE)]
     assert list(
         detect.unbacked_frames(frames, is_image, is_unbacked_code, never_call)
+    ) == []
+
+
+def test_sh04_ignores_unresolvable_but_not_private_memory():
+    """Regression: a kernel crash dump carries little user memory, so ntdll
+    entries resolve to no module. That is absence of evidence, not a foreign
+    syscall; without positive VAD evidence SH04 must stay silent."""
+    def unknown_module(_addr):
+        return None
+
+    def never_unbacked(_addr):
+        return False
+
+    frames = [frame(NTDLL)]   # in an image, but unnamed
+    assert list(
+        detect.foreign_syscall(frames, True, is_image, never_unbacked, unknown_module)
     ) == []
 
 
