@@ -49,6 +49,43 @@ def data_directory(read_mem, image_base, index):
     return (rva, size) if rva and size else None
 
 
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+
+
+def executable_sections(read_mem, image_base):
+    """Return [(start_rva, end_rva)] for sections marked executable.
+
+    A mapped image's VAD reports a single protection for the whole module, so
+    the VAD cannot tell .text from .data. Only the PE section table can, and
+    the distinction matters: .data holds pointers and per-process state that
+    differ by design, while .text must be identical wherever it is mapped.
+    """
+    dos = read_mem(image_base, 0x40)
+    if not dos or dos[:2] != b"MZ":
+        return []
+    e_lfanew = int.from_bytes(dos[0x3C:0x40], "little")
+    head = read_mem(image_base + e_lfanew, 0x18)
+    if not head or len(head) < 0x18 or head[:4] != b"PE\x00\x00":
+        return []
+    num_sections = int.from_bytes(head[6:8], "little")
+    size_optional = int.from_bytes(head[20:22], "little")
+    if not num_sections or num_sections > 96:
+        return []
+    table_rva = e_lfanew + 24 + size_optional
+    table = read_mem(image_base + table_rva, num_sections * 40)
+    if not table or len(table) < num_sections * 40:
+        return []
+    out = []
+    for i in range(num_sections):
+        entry = table[i * 40:(i + 1) * 40]
+        virtual_size = int.from_bytes(entry[8:12], "little")
+        virtual_addr = int.from_bytes(entry[12:16], "little")
+        characteristics = int.from_bytes(entry[36:40], "little")
+        if characteristics & IMAGE_SCN_MEM_EXECUTE and virtual_size:
+            out.append((virtual_addr, virtual_addr + virtual_size))
+    return out
+
+
 def _read_cstr(read_mem, addr, maxlen=128):
     """Read a NUL-terminated ASCII string, shrinking the read near page edges."""
     for n in (maxlen, 64, 32, 16):

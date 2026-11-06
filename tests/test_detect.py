@@ -162,6 +162,35 @@ def test_sh04_ignores_unresolvable_but_not_private_memory():
     ) == []
 
 
+def test_sh07_flags_frames_in_divergent_code():
+    """SH07 catches module stomping, which every unbacked-memory rule misses."""
+    stomped = IMAGE + 0x5000
+
+    def code_differs(addr):
+        return "code differs" if addr == stomped else None
+
+    frames = [frame(NTDLL), frame(stomped)]
+    hits = list(detect.modified_module_code(frames, code_differs))
+    assert len(hits) == 1
+    assert hits[0].rule == "SH07" and hits[0].address == stomped
+
+
+def test_sh07_includes_frame_zero():
+    """Frame 0 is where the thread was executing - the strongest evidence."""
+    def always(_addr):
+        return "code differs"
+
+    hits = list(detect.modified_module_code([frame(NTDLL)], always))
+    assert len(hits) == 1 and hits[0].frame == 0
+
+
+def test_sh07_silent_when_code_matches():
+    def never(_addr):
+        return None
+
+    assert list(detect.modified_module_code([frame(NTDLL)], never)) == []
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

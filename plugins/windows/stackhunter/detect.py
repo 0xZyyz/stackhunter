@@ -169,6 +169,27 @@ def truncated_stack(frames, module_name, min_frames=3):
         )
 
 
+def modified_module_code(frames, code_differs):
+    """SH07: a frame executes code that differs from the same module elsewhere.
+
+    Module stomping writes an implant into a legitimately mapped DLL, so the
+    memory stays file-backed and every "unbacked memory" rule is blind to it.
+    But a shared system DLL must be byte-identical in every process that maps
+    it, so the dump carries its own reference copy: compare this process's
+    bytes against the same module in other processes and the stomped one is the
+    outlier.
+
+    ``code_differs(addr)`` returns a detail string when the bytes at ``addr``
+    disagree with the consensus from other processes, else None. Frame 0 is
+    included here - unlike the return-address rules - because it is where the
+    thread was actually executing, which is the strongest evidence of all.
+    """
+    for i, frame in enumerate(frames):
+        detail = code_differs(frame.rip)
+        if detail:
+            yield Finding("SH07", "HIGH", i, frame.rip, detail)
+
+
 def unbacked_start_address(start_address, is_image, is_unbacked_code):
     """SH06: the thread's start address is in private executable memory.
 
@@ -186,7 +207,8 @@ def unbacked_start_address(start_address, is_image, is_unbacked_code):
 
 
 def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
-            call_preceded, module_name, include_experimental=False):
+            call_preceded, module_name, include_experimental=False,
+            code_differs=None):
     """Run every rule for one thread and return the findings, highest first.
 
     ``include_experimental`` enables rules that are not yet quiet enough on a
@@ -210,6 +232,8 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     )
     findings += list(truncated_stack(frames, module_name))
     findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))
+    if code_differs is not None:
+        findings += list(modified_module_code(frames, code_differs))
     order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     findings.sort(key=lambda f: (order.get(f.severity, 9), f.rule, f.frame))
     return findings

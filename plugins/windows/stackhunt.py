@@ -12,12 +12,17 @@ from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
 from volatility3.plugins.windows import pslist, threads, vadinfo
 from volatility3.plugins.windows.stackhunter import context as thread_context
-from volatility3.plugins.windows.stackhunter import detect, unwind
+from volatility3.plugins.windows.stackhunter import detect, pe, unwind
 
 vollog = logging.getLogger(__name__)
 
 # _KTHREAD_STATE value for a thread blocked in a wait.
 THREAD_STATE_WAITING = 5
+
+# Cross-process code comparison (SH07).
+CODE_SAMPLE_BYTES = 32   # enough to catch a stomped body, cheap to read
+REF_PROCESS_LIMIT = 6    # reference copies kept per module name
+MIN_AGREEING_REFS = 2    # a lone reference could itself be the stomped one
 
 
 class _Ranges:
@@ -80,7 +85,7 @@ class _ProcContext:
                 name = mod.BaseDllName.get_string() or None
             except (exceptions.InvalidAddressException, ValueError, AttributeError):
                 name = None
-            out.append((base, base + size - 1, (base, name)))
+            out.append((base, base + size - 1, (base, name, size)))
         return out
 
     @staticmethod
@@ -152,6 +157,14 @@ class _ProcContext:
     def is_image(self, addr):
         return self.modules.find(addr) is not None
 
+    def module_size(self, addr):
+        hit = self.modules.find(addr)
+        return hit[2] if hit else None
+
+    def is_executable(self, addr):
+        hit = self.vads.find(addr)
+        return bool(hit) and hit[1]
+
     def is_unbacked_code(self, addr):
         """Committed, executable and not backed by a mapped file."""
         hit = self.vads.find(addr)
@@ -207,10 +220,125 @@ class StackHunt(interfaces.plugins.PluginInterface):
             ),
         ]
 
+    def _build_module_index(self, kernel_name):
+        """Map module name -> a few (pid, base, layer) copies from other processes.
+
+        A shared DLL must be byte-identical everywhere it is mapped, so other
+        processes are the reference copy for detecting a stomped one. Built
+        across every process, not just the filtered set, because a --pid run
+        still needs somewhere to compare against.
+        """
+        index = {}
+        for proc in pslist.PsList.list_processes(
+            context=self.context, kernel_module_name=kernel_name
+        ):
+            try:
+                pid = int(proc.UniqueProcessId)
+                layer_name = proc.add_process_layer()
+            except exceptions.InvalidAddressException:
+                continue
+            try:
+                mods = proc.load_order_modules()
+            except exceptions.InvalidAddressException:
+                continue
+            for mod in mods:
+                try:
+                    base = int(mod.DllBase)
+                    size = int(mod.SizeOfImage)
+                    name = mod.BaseDllName.get_string()
+                except (exceptions.InvalidAddressException, ValueError, AttributeError):
+                    continue
+                if not base or not name or not size:
+                    continue
+                # Key on size as well as name: applications ship their own
+                # builds of common runtimes (OneDrive's MSVCP140.dll), and
+                # comparing different binaries guarantees a false positive.
+                copies = index.setdefault((name.lower(), size), [])
+                if len(copies) < REF_PROCESS_LIMIT:
+                    copies.append((pid, base, layer_name))
+        vollog.debug(f"module reference index: {len(index)} distinct modules")
+        return index
+
+    def _make_code_differs(self, index, pid, pc):
+        """Return a callable reporting when code at an address differs from peers.
+
+        Results are cached per (module, rva): many threads share the same
+        frames, so each distinct code site is compared only once.
+        """
+        cache = {}
+        exec_sections = {}
+        stats = {"calls": 0, "no_refs": 0, "compared": 0, "differ": 0}
+        self._last_stats = stats
+
+        def code_differs(addr):
+            stats["calls"] += 1
+            base = pc.resolve_module(addr)
+            name = pc.module_name(addr)
+            if base is None or not name:
+                return None
+            size = pc.module_size(addr)
+            if size is None:
+                return None
+            rva = addr - base
+            key = (name.lower(), size, rva)
+            if key in cache:
+                return cache[key]
+
+            # Only compare executable SECTIONS. The VAD reports one
+            # protection for a whole mapped image, so it cannot separate .text
+            # from .data, and .data differs between processes by design.
+            if base not in exec_sections:
+                exec_sections[base] = pe.executable_sections(pc.read_mem, base)
+            ranges = exec_sections[base]
+            if not ranges or not any(lo <= rva < hi for lo, hi in ranges):
+                cache[key] = None
+                return None
+            mine = pc.read_mem(addr, CODE_SAMPLE_BYTES)
+            if not mine or len(mine) < CODE_SAMPLE_BYTES:
+                cache[key] = None
+                return None
+
+            votes = {}
+            for ref_pid, ref_base, ref_layer in index.get((name.lower(), size), []):
+                if ref_pid == pid:
+                    continue
+                try:
+                    data = self.context.layers[ref_layer].read(
+                        ref_base + rva, CODE_SAMPLE_BYTES
+                    )
+                except (exceptions.InvalidAddressException, KeyError):
+                    continue
+                if data and len(data) == CODE_SAMPLE_BYTES:
+                    votes[data] = votes.get(data, 0) + 1
+
+            if not votes:
+                stats["no_refs"] += 1
+                cache[key] = None
+                return None
+            stats["compared"] += 1
+            majority, agreeing = max(votes.items(), key=lambda kv: kv[1])
+            # Hooks installed by security products appear in every process, so
+            # they become the majority and cancel out. Only an outlier differs.
+            if agreeing < MIN_AGREEING_REFS or mine == majority:
+                cache[key] = None
+                return None
+
+            stats["differ"] += 1
+            detail = (
+                f"code at {name}+{rva:#x} differs from {agreeing} other "
+                f"process(es): {mine[:8].hex()} vs {majority[:8].hex()}"
+            )
+            cache[key] = detail
+            return detail
+
+        return code_differs
+
     def _generator(self):
         kernel_name = self.config["kernel"]
         filter_func = pslist.PsList.create_pid_filter(self.config.get("pid", None))
         max_frames = self.config.get("max-frames", 256)
+        module_index = self._build_module_index(kernel_name)
+        self._last_stats = None
 
         for proc in pslist.PsList.list_processes(
             context=self.context,
@@ -234,6 +362,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     f"pid {pid}: no module list available, skipping user-mode rules"
                 )
                 continue
+            code_differs = self._make_code_differs(module_index, pid, pc)
 
             for thread in threads.Threads.list_threads(
                 self.context, kernel_name, proc
@@ -273,6 +402,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     pc.call_preceded,
                     pc.module_name,
                     include_experimental=self.config.get("experimental", False),
+                    code_differs=code_differs,
                 )
                 for finding in findings:
                     yield (
@@ -291,6 +421,9 @@ class StackHunt(interfaces.plugins.PluginInterface):
                             finding.detail,
                         ),
                     )
+
+        if getattr(self, "_last_stats", None):
+            vollog.debug(f"SH07 comparison stats: {self._last_stats}")
 
     def run(self):
         return renderers.TreeGrid(
