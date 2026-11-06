@@ -207,7 +207,50 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
-Still unproven: no malicious sample has been run through these rules yet, so
+### 2026-11-06: first true-positive test - FAILED, and why it matters
+
+Ran the rules against a known-malicious sample for the first time: the Zenodo
+"Memory Forensics Attack Simulation Dataset" (DOI 10.5281/zenodo.23575239),
+attack2 - *"NimPlantv2 process injection, scheduled-task persistence, and
+suspected outbound command-and-control activity"*, Windows 10 x64 raw image.
+
+**Result: 0 HIGH findings. SH01/SH02/SH06 did not fire. This is a genuine
+false negative on a known positive.**
+
+Ground truth established independently of the plugin:
+- `windows.netscan` shows **explorer.exe (pid 5832)** holding a connection to
+  192.168.135.57:8070 - an internal host on a non-standard port. A legitimate
+  shell process with outbound C2 is the injected host.
+- `windows.vadinfo` shows explorer.exe has **zero executable VADs without a
+  backing file**. Every executable region maps a real DLL.
+
+So the implant's code is **file-backed**: this is module stomping, overwriting
+a legitimately mapped DLL's code section in memory. That defeats the premise
+SH01/SH02/SH06 are built on - "executable memory with no backing image" - by
+construction, not by accident.
+
+Two things worth stating plainly in the write-up:
+
+1. **`windows.malfind` misses it too.** On this image malfind flags only
+   MsMpEng/OneDrive/SearchApp/smartscreen - the identical benign set it flags
+   on both clean images. The entire unbacked-executable-memory family of
+   detection, upstream included, is blind to module stomping.
+2. **SH03 is not a substitute.** With `--experimental` it produced 3 hits on
+   the injected explorer.exe vs 1 on a clean services.exe. Suggestive, not a
+   discriminator; it would not survive review as a detection.
+
+Consequence - the next rule to build, and it is now evidence-driven:
+
+> **SH07: in-memory code section differs from the on-disk image.** Compare a
+> mapped module's `.text` in memory against the file it claims to come from.
+> Module stomping cannot hide from this, because the whole technique depends on
+> the memory copy diverging from disk. Pairs naturally with the unwinder: a
+> frame returning into a stomped region is far stronger evidence than either
+> signal alone.
+
+Standing true-positive rate: still **0 of 1**. Known cause, concrete fix.
+
+Still unproven: no malicious sample has been detected by these rules yet, so
 the true-positive rate is unmeasured. Public corpora do not help here - the
 Volatility sample list has exactly one x64 Windows image (Win7 SP1, clean) and
 no x64 Windows malware images; Cridex/Shylock/R2D2/Zeus/Stuxnet are all XP x86
