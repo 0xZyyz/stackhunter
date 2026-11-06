@@ -12,7 +12,7 @@ from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
 from volatility3.plugins.windows import pslist, threads
 from volatility3.plugins.windows.stackhunter import context as thread_context
-from volatility3.plugins.windows.stackhunter import unwind
+from volatility3.plugins.windows.stackhunter import pe, unwind
 
 vollog = logging.getLogger(__name__)
 
@@ -86,17 +86,34 @@ class CallStack(interfaces.plugins.PluginInterface):
         return _ModuleMap(entries)
 
     @staticmethod
-    def _symbolize(modmap: _ModuleMap, rip: int) -> Tuple[str, str]:
-        """Map an address to (module, 'module+0xoffset').
+    def _make_symbolizer(modmap: _ModuleMap, read_mem):
+        """Build a cached address -> (module, symbol) resolver for one process.
 
-        Function-name resolution via PDBs is a later milestone; module+offset
-        is always available and unambiguous.
+        Export tables are parsed lazily and cached per module base, so a DLL
+        shared by many threads is parsed once.
         """
-        hit = modmap.find(rip)
-        if hit is None:
-            return "UNKNOWN", f"{rip:#x}"
-        base, _end, name = hit
-        return name, f"{name}+{rip - base:#x}"
+        export_cache = {}
+
+        def symbolize(rip: int) -> Tuple[str, str]:
+            hit = modmap.find(rip)
+            if hit is None:
+                return "UNKNOWN", f"{rip:#x}"
+            base, _end, name = hit
+            emap = export_cache.get(base)
+            if emap is None:
+                emap = pe.ExportMap(pe.export_symbols(read_mem, base))
+                export_cache[base] = emap
+            rva = rip - base
+            if emap:
+                nearest = emap.nearest(rva)
+                if nearest is not None:
+                    func, delta = nearest
+                    if delta:
+                        return name, f"{name}!{func}+{delta:#x}"
+                    return name, f"{name}!{func}"
+            return name, f"{name}+{rva:#x}"
+
+        return symbolize
 
     def _generator(self):
         kernel_name = self.config["kernel"]
@@ -130,6 +147,8 @@ class CallStack(interfaces.plugins.PluginInterface):
             def resolve_module(addr, _m=modmap):
                 hit = _m.find(addr)
                 return hit[0] if hit else None
+
+            symbolize = self._make_symbolizer(modmap, read_mem)
 
             for thread in threads.Threads.list_threads(
                 self.context, kernel_name, proc
@@ -169,7 +188,7 @@ class CallStack(interfaces.plugins.PluginInterface):
                         max_frames=max_frames,
                     )
                 ):
-                    module, symbol = self._symbolize(modmap, frame.rip)
+                    module, symbol = symbolize(frame.rip)
                     yield (
                         0,
                         (
