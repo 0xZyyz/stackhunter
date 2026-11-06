@@ -10,11 +10,23 @@ from volatility3.framework import exceptions, interfaces, renderers
 from volatility3.framework.configuration import requirements
 from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
-from volatility3.plugins.windows import pslist, threads
+from volatility3.plugins.windows import modules, pslist, threads
 from volatility3.plugins.windows.stackhunter import context as thread_context
 from volatility3.plugins.windows.stackhunter import pe, unwind
 
 vollog = logging.getLogger(__name__)
+
+
+def canonical(addr: int) -> int:
+    """Sign-extend a 48-bit x64 virtual address into canonical form.
+
+    Kernel pointers come back from some symbol types with the top 16 bits
+    stripped, so 0xffffc70cfc3e8e30 reads as 0xc70cfc3e8e30 and matches nothing.
+    User-mode addresses have bit 47 clear and are returned unchanged.
+    """
+    if addr & (1 << 47):
+        return addr | 0xFFFF000000000000
+    return addr
 
 
 class _ModuleMap:
@@ -57,6 +69,15 @@ class CallStack(interfaces.plugins.PluginInterface):
                 name="max-frames",
                 description="Maximum number of frames to unwind per thread",
                 default=256,
+                optional=True,
+            ),
+            requirements.BooleanRequirement(
+                name="kernel-stacks",
+                description=(
+                    "Also walk each thread's kernel stack (heuristic seed: "
+                    "_KSWITCH_FRAME is not in public symbols)"
+                ),
+                default=False,
                 optional=True,
             ),
             requirements.VersionRequirement(
@@ -115,10 +136,96 @@ class CallStack(interfaces.plugins.PluginInterface):
 
         return symbolize
 
+    def _kernel_space(self):
+        """Return (read_mem, resolve_module, symbolize) for kernel addresses.
+
+        Kernel frames live in the kernel layer and in driver images, neither of
+        which the per-process view covers, so they need their own reader and
+        module map. Built once and reused for every thread.
+        """
+        kernel = self.context.modules[self.config["kernel"]]
+        layer = self.context.layers[kernel.layer_name]
+
+        entries: List[Tuple[int, int, str]] = []
+        try:
+            for mod in modules.Modules.list_modules(self.context, self.config["kernel"]):
+                try:
+                    base = canonical(int(mod.DllBase))
+                    size = int(mod.SizeOfImage)
+                    name = mod.BaseDllName.get_string()
+                except (exceptions.InvalidAddressException, ValueError, AttributeError):
+                    continue
+                if base and size:
+                    entries.append((base, base + size, name))
+        except exceptions.InvalidAddressException:
+            pass
+        kmap = _ModuleMap(entries)
+        vollog.debug(f"kernel module map: {len(entries)} modules")
+
+        def read_mem(addr, size):
+            try:
+                return layer.read(addr, size)
+            except exceptions.InvalidAddressException:
+                return None
+
+        def resolve_module(addr):
+            hit = kmap.find(addr)
+            return hit[0] if hit else None
+
+        return read_mem, resolve_module, self._make_symbolizer(kmap, read_mem)
+
+    @staticmethod
+    def _kernel_frames(kernel_space, thread, pid, proc_name, tid, max_frames):
+        """Walk one thread's kernel stack.
+
+        ``_KTHREAD.KernelStack`` points at the saved kernel stack pointer, but
+        the switch frame on top of it (`_KSWITCH_FRAME`) is not described in
+        public symbols, so its layout cannot be read portably. Instead the
+        stack is scanned for the first call-preceded pointer into a kernel
+        module; table unwinding takes over from there. The seed frame is
+        therefore always heuristic.
+        """
+        read_mem, resolve_module, symbolize = kernel_space
+        try:
+            stack_pointer = canonical(int(thread.Tcb.KernelStack))
+        except (exceptions.InvalidAddressException, AttributeError, ValueError):
+            return
+        if not stack_pointer:
+            vollog.debug(f"tid {tid}: KernelStack is 0")
+            return
+        seed = unwind._scan_for_return(read_mem, resolve_module, stack_pointer)
+        if seed is None:
+            vollog.debug(f"tid {tid}: no kernel frame found at {stack_pointer:#x}")
+            return
+        rip, rsp = seed
+        for i, frame in enumerate(
+            unwind.unwind_stack(
+                resolve_module, read_mem, rip, rsp, 0, max_frames=max_frames
+            )
+        ):
+            module, symbol = symbolize(frame.rip)
+            yield (
+                0,
+                (
+                    pid,
+                    proc_name,
+                    tid,
+                    "kernel",
+                    i,
+                    format_hints.Hex(frame.rip),
+                    format_hints.Hex(frame.rsp),
+                    module,
+                    symbol,
+                    "heuristic" if i == 0 else frame.trust,
+                ),
+            )
+
     def _generator(self):
         kernel_name = self.config["kernel"]
         filter_func = pslist.PsList.create_pid_filter(self.config.get("pid", None))
         max_frames = self.config.get("max-frames", 256)
+        want_kernel = self.config.get("kernel-stacks", False)
+        kernel_space = self._kernel_space() if want_kernel else None
 
         for proc in pslist.PsList.list_processes(
             context=self.context,
@@ -168,6 +275,7 @@ class CallStack(interfaces.plugins.PluginInterface):
                             pid,
                             proc_name,
                             tid,
+                            "user",
                             renderers.NotAvailableValue(),
                             renderers.NotAvailableValue(),
                             renderers.NotAvailableValue(),
@@ -176,32 +284,37 @@ class CallStack(interfaces.plugins.PluginInterface):
                             renderers.NotAvailableValue(),
                         ),
                     )
-                    continue
+                else:
+                    for i, frame in enumerate(
+                        unwind.unwind_stack(
+                            resolve_module,
+                            read_mem,
+                            ctx.rip,
+                            ctx.rsp,
+                            ctx.rbp,
+                            max_frames=max_frames,
+                        )
+                    ):
+                        module, symbol = symbolize(frame.rip)
+                        yield (
+                            0,
+                            (
+                                pid,
+                                proc_name,
+                                tid,
+                                "user",
+                                i,
+                                format_hints.Hex(frame.rip),
+                                format_hints.Hex(frame.rsp),
+                                module,
+                                symbol,
+                                frame.trust,
+                            ),
+                        )
 
-                for i, frame in enumerate(
-                    unwind.unwind_stack(
-                        resolve_module,
-                        read_mem,
-                        ctx.rip,
-                        ctx.rsp,
-                        ctx.rbp,
-                        max_frames=max_frames,
-                    )
-                ):
-                    module, symbol = symbolize(frame.rip)
-                    yield (
-                        0,
-                        (
-                            pid,
-                            proc_name,
-                            tid,
-                            i,
-                            format_hints.Hex(frame.rip),
-                            format_hints.Hex(frame.rsp),
-                            module,
-                            symbol,
-                            frame.trust,
-                        ),
+                if kernel_space is not None:
+                    yield from self._kernel_frames(
+                        kernel_space, thread, pid, proc_name, tid, max_frames
                     )
 
     def run(self):
@@ -210,6 +323,7 @@ class CallStack(interfaces.plugins.PluginInterface):
                 ("PID", int),
                 ("Process", str),
                 ("TID", int),
+                ("Mode", str),
                 ("Frame", int),
                 ("Rip", format_hints.Hex),
                 ("Rsp", format_hints.Hex),
