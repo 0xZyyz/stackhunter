@@ -154,6 +154,7 @@ class CallStack(interfaces.plugins.PluginInterface):
                             renderers.NotAvailableValue(),
                             "<no user context>",
                             renderers.NotAvailableValue(),
+                            renderers.NotAvailableValue(),
                         ),
                     )
                     continue
@@ -180,6 +181,7 @@ class CallStack(interfaces.plugins.PluginInterface):
                             format_hints.Hex(frame.rsp),
                             module,
                             symbol,
+                            frame.trust,
                         ),
                     )
 
@@ -194,6 +196,7 @@ class CallStack(interfaces.plugins.PluginInterface):
                 ("Rsp", format_hints.Hex),
                 ("Module", str),
                 ("Symbol", str),
+                ("Confidence", str),
             ],
             self._generator(),
         )

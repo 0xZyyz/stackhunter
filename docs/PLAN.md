@@ -116,8 +116,15 @@ Live run on the Win10 19041 image (powershell.exe, pid 3144): top frames
 correct (ntdll wait stub -> KERNELBASE -> KERNEL32 thread-start thunk), module
 symbolization working across ntdll/KERNELBASE/KERNEL32/win32u/USER32.
 
+Added the call-preceded-return heuristic fallback (`_scan_for_return` +
+`_call_preceded` in `unwind.py`): when table unwinding fails (paged-out
+`.pdata`), scan the stack for the next in-module, call-preceded pointer. Frames
+now carry a `trust` field ("exact"/"heuristic"), surfaced as the `Confidence`
+column. Effect on the Win10 image: powershell thread 6648 went from ~2 frames
+to 25+, walking clr.dll/mscorlib.ni.dll.
+
 Known gaps (next, need WinDbg ground truth to tune):
-- Some stacks stop short or show one garbage frame when a function's `.pdata`
-  page is paged out -> implement the call-preceded-return heuristic fallback
-  (PLAN "Unwinder" step 4) with `confidence=heuristic`.
+- Heuristic can admit occasional false frames on the .NET/JIT path (popped
+  managed data, returns into non-module JIT code shown as UNKNOWN). Tune
+  against WinDbg; detections should weight `exact` frames.
 - Function-name symbols (PDBs), kernel stacks + kernel->user transition.

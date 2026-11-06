@@ -46,7 +46,8 @@ UNW_FLAG_CHAININFO = 0x4
 
 RuntimeFunction = collections.namedtuple("RuntimeFunction", "begin end unwind_rva")
 RegState = collections.namedtuple("RegState", "rip rsp rbp")
-Frame = collections.namedtuple("Frame", "rip rsp rbp")
+Frame = collections.namedtuple("Frame", "rip rsp rbp trust")
+Frame.__new__.__defaults__ = ("exact",)  # "exact" (tables) or "heuristic" (scan)
 
 
 # --------------------------------------------------------------------------- #
@@ -286,20 +287,70 @@ def virtual_unwind(read_mem, image_base, rip, rsp, rbp):
 # --------------------------------------------------------------------------- #
 # Full-stack walk
 # --------------------------------------------------------------------------- #
+def _call_preceded(read_mem, target):
+    """True if the bytes just before ``target`` end in a CALL instruction.
+
+    A genuine return address always sits immediately after a call. Covers the
+    E8 rel32 form and the common FF /2 (indirect call) encodings. Heuristic by
+    nature, so a caller should mark frames recovered this way accordingly.
+    """
+    buf = read_mem(target - 16, 16)
+    if not buf or len(buf) < 16:
+        return False
+    if buf[11] == 0xE8:  # E8 rel32 -> 5-byte call ending at target
+        return True
+    # FF /2: the ModRM reg field == 2 selects CALL. Check the lengths an
+    # indirect call commonly takes (2, 3, 6, 7 bytes including prefixes).
+    for length in (2, 3, 6, 7):
+        op = 16 - length
+        if buf[op] == 0xFF and (buf[op + 1] & 0x38) == 0x10:
+            return True
+    return False
+
+
+def _scan_for_return(read_mem, resolve_module, start_rsp, max_slots=256):
+    """Scan the stack upward for the next call-preceded, in-module pointer.
+
+    Returns (return_address, rsp_above_it) or None. Used only when table-based
+    unwinding fails, e.g. the function's .pdata page is not resident.
+    """
+    addr = start_rsp
+    for _ in range(max_slots):
+        val = _ru64(read_mem, addr)
+        if val is None:
+            return None
+        if val and resolve_module(val) is not None and _call_preceded(read_mem, val):
+            return val, addr + 8
+        addr += 8
+    return None
+
+
 def unwind_stack(resolve_module, read_mem, rip, rsp, rbp, max_frames=256):
-    """Yield Frame(rip, rsp, rbp) from the innermost frame outward.
+    """Yield Frame(rip, rsp, rbp, trust) from the innermost frame outward.
 
     ``resolve_module(addr)`` returns the image base of the module containing
-    ``addr`` (for its .pdata), or None. Walking stops when a frame falls in no
-    known module, when the unwind data runs out, when RSP fails to increase
-    (stacks grow toward higher addresses as we unwind), or at ``max_frames``.
+    ``addr`` (for its .pdata), or None. A frame is ``trust="exact"`` when
+    recovered from unwind tables and ``trust="heuristic"`` when recovered by
+    the stack scan. RSP strictly increases every step, so the walk always makes
+    progress; it stops when neither method yields a higher frame, or at
+    ``max_frames``.
     """
+    trust = "exact"
     for _ in range(max_frames):
-        yield Frame(rip, rsp, rbp)
+        yield Frame(rip, rsp, rbp, trust)
         base = resolve_module(rip)
-        if base is None:
+        nxt = (
+            virtual_unwind(read_mem, base, rip, rsp, rbp)
+            if base is not None
+            else None
+        )
+        if nxt is not None and nxt.rip and nxt.rsp > rsp:
+            rip, rsp, rbp = nxt.rip, nxt.rsp, nxt.rbp
+            trust = "exact"
+            continue
+        scan_from = nxt.rsp if (nxt is not None and nxt.rsp > rsp) else rsp
+        found = _scan_for_return(read_mem, resolve_module, scan_from)
+        if found is None:
             return
-        nxt = virtual_unwind(read_mem, base, rip, rsp, rbp)
-        if nxt is None or not nxt.rip or nxt.rsp <= rsp:
-            return
-        rip, rsp, rbp = nxt.rip, nxt.rsp, nxt.rbp
+        rip, rsp = found
+        trust = "heuristic"

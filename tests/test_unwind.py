@@ -146,6 +146,29 @@ def test_unwind_stack_walk():
     assert len(frames) == 2  # leaf's 0 return terminates the walk
 
 
+def test_call_preceded():
+    target = 0x140006000
+    # E8 rel32 call ending exactly at target.
+    mem = FakeMem()
+    pre = bytearray(16)
+    pre[11] = 0xE8  # byte at target-5
+    mem.write(target - 16, pre)
+    assert unwind._call_preceded(mem.read, target) is True
+
+    # FF D0 (call rax) ending at target.
+    mem2 = FakeMem()
+    pre2 = bytearray(16)
+    pre2[14] = 0xFF  # target-2
+    pre2[15] = 0xD0  # ModRM reg field == 2
+    mem2.write(target - 16, pre2)
+    assert unwind._call_preceded(mem2.read, target) is True
+
+    # Plain NOPs are not a call.
+    mem3 = FakeMem()
+    mem3.write(target - 16, bytes([0x90] * 16))
+    assert unwind._call_preceded(mem3.read, target) is False
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
