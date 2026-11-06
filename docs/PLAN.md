@@ -172,6 +172,41 @@ Requiring an execution path is what removes the false positives.
 silent failure there would make every region look non-executable and quietly
 disable SH01/SH02/SH06 - which would look identical to a clean result.
 
+### 2026-11-06: second image (13Cubed Win10 x64 crash dump, captured 2025-03-07)
+
+Tested against an independent system in a different dump format
+(`PAGEDU64` kernel crash dump vs the raw image used so far). It exposed three
+bugs that a single test image could never have shown, all with one root cause:
+**missing information was being scored as evidence of malice.**
+
+1. Module ranges were dropped when `BaseDllName` was paged out. Kernel crash
+   dumps carry little user memory, so ntdll's name was unreadable while its
+   range was fine - and discarding it made the whole range look unbacked.
+   SH04 fired on 316 threads. Keep the range, leave the name unknown.
+2. SH04 reported "no backing image" for any address it could not resolve. It
+   now requires positive VAD evidence of private executable memory.
+3. SH05 called a short stack truncated even when the walk had merely run out of
+   readable pages. It now requires the final frame to resolve to a named module.
+
+Processes with no loaded-module list at all are skipped: without it there is no
+way to separate image-backed from injected code.
+
+| | Image A (raw, 19041) | Image B (crash dump, 2025) |
+|---|---|---|
+| Findings | 1 | 595 -> **4** |
+| HIGH | 0 | 316 -> **0** |
+
+Image A unchanged, so no regression. Negative control on image B: `malfind`
+flags RWX memory in OneDrive and MsMpEng only - the same benign Defender/JIT
+pattern as image A - and StackHunter stays silent. Positive control: 149 of 160
+processes were analysed (11 skipped), and for MsMpEng StackHunter independently
+counts 15 executable non-file-backed regions. The rules are live and see that
+memory; they decline to alert because no call stack returns into it.
+
+Lesson worth stating in the write-up: a detection plugin must distinguish
+"I looked and found nothing" from "I could not look". Conflating them turns
+every incomplete dump into a wall of false positives.
+
 Still unproven: no malicious sample has been run through these rules yet, so
 the true-positive rate is unmeasured. Public corpora do not help here - the
 Volatility sample list has exactly one x64 Windows image (Win7 SP1, clean) and
