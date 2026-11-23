@@ -268,14 +268,86 @@ def unbacked_start_address(start_address, is_image, is_unbacked_code):
         )
 
 
+def spoofed_call_sites(frames, call_site_mismatch, is_image):
+    """SH09: a frame's call site does not lead to the function above it.
+
+    Validation covers only the stack's *anchored prefix*: the unbroken run from
+    frame 0 in which every frame was recovered by table unwinding and lands in a
+    loaded module. Past the first heuristic or out-of-module frame the walk's
+    stack pointer is no longer trustworthy, so neighbouring frames are not
+    known to be caller and callee, and checking them reports the walker's own
+    drift as forgery. (On a clean Windows 10 image that drift produced 240+
+    false positives.) A forged frame meant to survive unwinding stays inside
+    the prefix, which is where it has to be checked.
+
+    ``call_site_mismatch(caller_ret, callee_rip)`` returns a detail string only
+    for a proven mismatch.
+    """
+    if not frames or not is_image(frames[0].rip):
+        return
+    for i in range(1, len(frames)):
+        caller, callee = frames[i], frames[i - 1]
+        if caller.trust != "exact" or not is_image(caller.rip):
+            return  # anchored prefix ends here
+        detail = call_site_mismatch(caller.rip, callee.rip)
+        if detail:
+            yield Finding("SH09", "HIGH", i, caller.rip, detail)
+
+
+def staged_contexts(contexts, symbol_at, classify):
+    """SH10: CONTEXT records staged to call sleep-mask APIs.
+
+    ``contexts`` is an iterable of (address, Context). ``symbol_at(addr)``
+    returns (module, function, delta) or None. Only an RIP exactly at a
+    function's entry (delta 0) counts: a captured CONTEXT points into code that
+    was running, a staged one points at the call it will make.
+    """
+    for address, ctx in contexts:
+        sym = symbol_at(ctx.rip)
+        if not sym or sym[2] != 0:
+            continue
+        module, function, _ = sym
+        severity = classify(function)
+        if severity:
+            yield Finding(
+                "SH10", severity, -1, address,
+                f"CONTEXT staged to call {module}!{function} "
+                f"(rcx={ctx.rcx:#x} rdx={ctx.rdx:#x} r8={ctx.r8:#x}) - sleep-mask chain",
+            )
+
+
+def suspicious_apcs(apcs, is_image, is_unbacked_code, symbol_at):
+    """SH11: a pending user-mode APC that resumes a CONTEXT or runs private code.
+
+    ``apcs`` is an iterable of (normal_routine, normal_context). Foliage-style
+    sleep masks queue APCs whose routine is NtContinue, each resuming a staged
+    CONTEXT. APC injection queues a routine that lives in private memory -
+    directly, or as the callback RtlDispatchAPC is handed.
+    """
+    for routine, context in apcs:
+        sym = symbol_at(routine) if routine else None
+        name = sym[1].lower() if sym and sym[2] == 0 else ""
+        if name in ("ntcontinue", "zwcontinue"):
+            yield Finding("SH11", "HIGH", -1, routine,
+                          f"user APC queued to {sym[0]}!{sym[1]} (context {context:#x})"
+                          " - resumes a staged CONTEXT")
+        elif routine and not is_image(routine) and is_unbacked_code(routine):
+            yield Finding("SH11", "HIGH", -1, routine,
+                          "user APC routine is in private memory - APC injection")
+        elif name in ("rtldispatchapc", "basedispatchapc") and context \
+                and not is_image(context) and is_unbacked_code(context):
+            yield Finding("SH11", "HIGH", -1, context,
+                          "user APC dispatches to a callback in private memory - APC injection")
+
+
 def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
             call_preceded, module_name, include_experimental=False,
             code_differs=None, has_vad=None, is_readable=None,
-            in_own_stack=None):
+            in_own_stack=None, call_site_mismatch=None):
     """Run every rule for one thread and return the findings, highest first.
 
     ``include_experimental`` enables rules that are not yet quiet enough on a
-    clean image (currently SH03). Defaults off so a clean baseline stays clean.
+    clean image (SH03, SH09). Defaults off so a clean baseline stays clean.
     """
     findings = []
     findings += list(
@@ -299,6 +371,12 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))
     if code_differs is not None:
         findings += list(modified_module_code(frames, code_differs))
+    # SH09 is experimental: on two clean-ish Windows 10 captures it still raises
+    # 6 false positives after every validator fix, most of them on the frame
+    # just above a system call, where capture smear (kernel and user pages
+    # copied moments apart) leaves the stack slot overwritten.
+    if include_experimental and call_site_mismatch is not None:
+        findings += list(spoofed_call_sites(frames, call_site_mismatch, is_image))
     if has_vad is not None and is_readable is not None:
         findings += list(
             vadless_execution(frames, has_vad, is_readable, call_preceded, module_name)

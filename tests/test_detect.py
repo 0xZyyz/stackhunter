@@ -286,6 +286,89 @@ def test_sh08_ignores_kernel_addresses():
         [kernel], no_vads, _readable, always_call, module_name)) == []
 
 
+# ---- SH09 / SH10 / SH11 ----------------------------------------------------
+
+def test_sh09_flags_proven_call_site_mismatch():
+    def mismatch(caller, callee):
+        return "call does not lead to callee" if caller == IMAGE + 0x2000 else None
+
+    frames = [frame(NTDLL), frame(IMAGE + 0x2000)]
+    hits = list(detect.spoofed_call_sites(frames, mismatch, is_image))
+    assert len(hits) == 1 and hits[0].rule == "SH09" and hits[0].frame == 1
+
+
+def test_sh09_skips_heuristic_frames():
+    """Only table-unwound frames are known to be adjacent to the one above."""
+    def always(_c, _e):
+        return "mismatch"
+
+    frames = [frame(NTDLL), frame(IMAGE + 0x2000, trust="heuristic")]
+    assert list(detect.spoofed_call_sites(frames, always, is_image)) == []
+
+
+class _Ctx:
+    def __init__(self, rip):
+        self.rip, self.rcx, self.rdx, self.r8 = rip, 0x8050000, 0xD8000, 4
+
+
+def _symbols(table):
+    return lambda addr: table.get(addr)
+
+
+def test_sh10_flags_context_staged_at_api_entry():
+    sym = _symbols({0x7FF0: ("KERNELBASE.dll", "VirtualProtect", 0)})
+    hits = list(detect.staged_contexts([(0x9000, _Ctx(0x7FF0))], sym,
+                                       lambda n: "HIGH" if n == "VirtualProtect" else None))
+    assert len(hits) == 1 and hits[0].rule == "SH10"
+    assert "rcx=0x8050000" in hits[0].detail
+
+
+def test_sh10_ignores_captured_context_mid_function():
+    """A real captured CONTEXT points inside running code, not at an entry."""
+    sym = _symbols({0x7FF0: ("KERNELBASE.dll", "VirtualProtect", 0x1A)})
+    assert list(detect.staged_contexts([(0x9000, _Ctx(0x7FF0))], sym,
+                                       lambda n: "HIGH")) == []
+
+
+def test_sh11_flags_apc_to_ntcontinue():
+    sym = _symbols({0x7FF8: ("ntdll.dll", "NtContinue", 0)})
+    hits = list(detect.suspicious_apcs([(0x7FF8, 0x9000)], is_image,
+                                       is_unbacked_code, sym))
+    assert len(hits) == 1 and hits[0].rule == "SH11"
+
+
+def test_sh11_flags_apc_routine_in_private_memory():
+    hits = list(detect.suspicious_apcs([(PRIVATE, 0)], is_image,
+                                       is_unbacked_code, _symbols({})))
+    assert len(hits) == 1 and "APC injection" in hits[0].detail
+
+
+def test_sh11_flags_rtldispatchapc_with_private_callback():
+    sym = _symbols({NTDLL: ("ntdll.dll", "RtlDispatchAPC", 0)})
+    hits = list(detect.suspicious_apcs([(NTDLL, PRIVATE)], is_image,
+                                       is_unbacked_code, sym))
+    assert len(hits) == 1 and hits[0].address == PRIVATE
+
+
+def test_sh11_ignores_ordinary_apc():
+    sym = _symbols({NTDLL: ("ntdll.dll", "RtlDispatchAPC", 0)})
+    assert list(detect.suspicious_apcs([(NTDLL, IMAGE + 0x4000)], is_image,
+                                       is_unbacked_code, sym)) == []
+
+
+def test_sh09_stops_at_first_out_of_module_frame():
+    """Regression: past a garbage frame the walk has drifted, so neighbours are
+    no longer caller and callee. On clean Windows 10 checking them anyway
+    reported the unwinder's own drift as 240+ forged frames."""
+    def always(_c, _e):
+        return "mismatch"
+
+    frames = [frame(NTDLL), frame(IMAGE + 0x2000), frame(0xD5969FFB28),
+              frame(IMAGE + 0x3000), frame(IMAGE + 0x4000)]
+    hits = list(detect.spoofed_call_sites(frames, always, is_image))
+    assert [h.frame for h in hits] == [1]   # only the anchored pair
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

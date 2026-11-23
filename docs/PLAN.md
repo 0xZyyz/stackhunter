@@ -207,6 +207,43 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
+### 2026-11-24: SH09 forged-stack detection, SH10/SH11 sleep-mask artifacts
+
+Measured against the existing plugins first, to state originality honestly.
+Upstream `windows.malware.suspicious_threads` already checks thread start
+addresses (overlaps SH06), `direct/indirect_system_calls` overlap SH04's goal,
+`unhooked_system_calls` overlaps SH07's idea. But on the two samples:
+`suspicious_threads` misses the Cobalt Strike beacon (its thread started at a
+normal address) and `malfind` misses NimPlant. StackHunter catches both.
+
+**SH10** (CONTEXT records staged at VirtualProtect/NtContinue/SystemFunction032
+entry points - Ekko) and **SH11** (user APCs to NtContinue or private memory -
+Foliage, APC injection): 0 false positives on both images, no true positive
+available yet. SH10 finds records by the fixed x64 segment-selector signature
+and costs little (full-image runs 33-52 s).
+
+**SH09** (call-site validation with capstone): does the CALL before each return
+address lead, via thunks and tail jumps, to the frame above? Only proven
+mismatches count; register calls and `jmp rax` dispatchers give no verdict.
+
+| Version | False positives (2 images) | Cause found |
+|---|---|---|
+| v1 | 244 | validated frames after the unwinder had drifted |
+| anchored prefix | 12 | (see below) |
+| + leaf-function sweep | 6 | leaf functions have no unwind data and can be any length; KERNELBASE!Sleep jumps 16 bytes ahead to SleepEx |
+
+Two hypotheses were tested and rejected along the way (hot/cold fragment
+scanning, stale context of running threads); the measurements did not move. A
+diagnostic of the remaining SearchIndexer case showed the stack slot above a
+waiting syscall holding `__security_check_cookie`'s return address from the
+caller's *epilogue* - the wait had already returned when the user stack page
+was copied. Both trap-frame sources agree, so this is capture smear.
+
+Decision (set before the final run): not zero, so SH09 ships behind
+`--experimental`. It earned its keep regardless - it is a consistency check on
+the unwinder and found two real validator bugs plus a real unwinder weakness
+(frames past frame-pointer functions such as WaitForMultipleObjectsEx).
+
 ### 2026-11-23: NimPlant DETECTED - true-positive rate 2 of 2
 
 The attack2 miss is solved, and it was never a capture problem.

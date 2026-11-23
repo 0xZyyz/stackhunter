@@ -46,7 +46,8 @@ vol -p /path/to/stackhunter/plugins -f memory.raw windows.stackhunt
 | `--pid` | both | Filter to specific process IDs |
 | `--max-frames` | both | Frames to unwind per thread (default 256) |
 | `--kernel-stacks` | `callstack` | Also walk each thread's kernel stack |
-| `--experimental` | `stackhunt` | Enable rules still being tuned (SH03) |
+| `--experimental` | `stackhunt` | Enable rules still being tuned (SH03, SH09) |
+| `--no-context-scan` | `stackhunt` | Skip SH10's scan of private memory |
 
 ## Example: a sleeping Cobalt Strike beacon
 
@@ -75,6 +76,9 @@ and SH02, and that address lands inside a region `malfind` independently flags.
 | SH06 | Thread start address in private memory | Injected threads |
 | SH07 | Frame executes code differing from the same module in other processes | Module stomping, patched code |
 | SH08 | Frame executes from memory no VAD describes | VAD unlinking, process hollowing |
+| SH09 | A frame's call site does not lead to the function above it | Forged stacks: ThreadStackSpoofer, SilentMoonwalk (`--experimental`) |
+| SH10 | CONTEXT record staged to call VirtualProtect, NtContinue, SystemFunction032... | Ekko-style sleep masks |
+| SH11 | Pending user APC to NtContinue, or into private memory | Foliage sleep masks, APC injection |
 
 ### Why `malfind` misses what StackHunter catches
 
@@ -119,6 +123,19 @@ Precision against `malfind` on the Cobalt Strike image:
 
 Both find the beacon. One of them buries it.
 
+Against the existing Volatility plugins, on both malicious samples:
+
+| | `malfind` | `suspicious_threads` | `windows.stackhunt` |
+|---|---|---|---|
+| Cobalt Strike (powershell.exe) | found, among 1273 regions | **missed** | **caught** |
+| NimPlant (explorer.exe, msedge.exe) | **missed** | caught | **caught** |
+
+`suspicious_threads` checks where a thread *started*; the Cobalt Strike beacon
+thread started at an ordinary address, so only its live call stack gives it
+away. `malfind` checks a region's recorded protection, which NimPlant's loader
+left reading `PAGE_READWRITE`. StackHunter is the only one of the three that
+catches both.
+
 On the NimPlant image, upstream `windows.hollowprocesses` reports smartscreen as
 hollowed because its VAD tree has no entry at the image base. That tree is
 truncated -- it is also missing ntdll -- so the signal is a capture artifact.
@@ -149,8 +166,16 @@ function reports as `module+0xoffset` rather than being mislabelled.
 - **x64 only.** 32-bit and WoW64 stacks are not unwound.
 - Export-based symbols cover a module's public surface; private functions are
   reported as `module+offset`.
-- SH03 is noisy pending frame-by-frame validation against WinDbg and is off by
-  default.
+- SH03 and SH09 are off by default. SH09 validates each call site against the
+  frame above it; on two Windows 10 captures it still reports 6 false
+  positives, most on the frame just above a system call. Live captures are
+  smeared - the kernel's saved registers and the user stack can be copied
+  moments apart - which can make a normal thread look forged.
+- SH10/SH11 have no confirmed detection yet: neither test sample uses an
+  Ekko- or Foliage-style sleep mask.
+- Stacks through frame-pointer functions (e.g. `WaitForMultipleObjectsEx`) can
+  lose accuracy past that frame; recovering the user's registers from the
+  kernel stack would fix it.
 - SH07 compares against other processes, so a module loaded in only one process
   has no reference.
 - Detection rules that rest on "memory with no backing image" cannot see

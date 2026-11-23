@@ -6,13 +6,14 @@ import bisect
 import logging
 from typing import List
 
-from volatility3.framework import exceptions, interfaces, renderers
+from volatility3.framework import constants, exceptions, interfaces, renderers
+from volatility3.framework.layers import scanners
 from volatility3.framework.configuration import requirements
 from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
 from volatility3.plugins.windows import pslist, threads, vadinfo
 from volatility3.plugins.windows.stackhunter import context as thread_context
-from volatility3.plugins.windows.stackhunter import detect, pe, unwind
+from volatility3.plugins.windows.stackhunter import callsite, detect, pe, sleepmask, unwind
 
 vollog = logging.getLogger(__name__)
 
@@ -27,7 +28,13 @@ MIN_AGREEING_REFS = 2
 # SH08 only trusts the VAD tree when it covers ntdll and at most this many
 # PEB-listed modules lack a VAD. More than that is a truncated walk, and a
 # missing VAD is a gap in what we could see, not evidence of hidden code.
-MAX_MODULES_WITHOUT_VAD = 1    # a lone reference could itself be the stomped one
+MAX_MODULES_WITHOUT_VAD = 1
+
+# SH10 scans private memory for staged CONTEXT records. Bounded so one huge heap
+# (a browser's, say) cannot dominate the run.
+MAX_CONTEXT_SCAN_REGION = 64 * 1024 * 1024
+MAX_CONTEXT_SCAN_PER_PROCESS = 512 * 1024 * 1024
+MAX_APCS_PER_THREAD = 64    # a lone reference could itself be the stomped one
 
 
 class _Ranges:
@@ -67,6 +74,8 @@ class _ProcContext:
         self.vad_coverage = 0.0
         self.ntdll_in_vads = False
         self.modules_without_vad = 0
+        self._exports = {}
+        self._validator = None
         try:
             layer_name = proc.add_process_layer()
         except exceptions.InvalidAddressException:
@@ -227,6 +236,32 @@ class _ProcContext:
         """
         return self.ntdll_in_vads and self.modules_without_vad <= MAX_MODULES_WITHOUT_VAD
 
+    @property
+    def validator(self):
+        if self._validator is None:
+            self._validator = callsite.CallSiteValidator(self.read_mem, self.resolve_module)
+        return self._validator
+
+    def symbol_at(self, addr):
+        """(module, export, delta) for an address, or None."""
+        hit = self.modules.find(addr)
+        if not hit:
+            return None
+        base, name, _size, _path = hit
+        emap = self._exports.get(base)
+        if emap is None:
+            emap = pe.ExportMap(pe.export_symbols(self.read_mem, base))
+            self._exports[base] = emap
+        nearest = emap.nearest(addr - base)
+        if not nearest:
+            return None
+        return (name or "?", nearest[0], nearest[1])
+
+    def private_regions(self):
+        """(start, size) of every VAD not backed by a file."""
+        return [(start, end - start + 1)
+                for start, end, (backed, _x, _p) in self.vads._ranges if not backed]
+
     def has_vad(self, addr):
         """True when the kernel's VAD tree records this address at all."""
         return self.vads.find(addr) is not None
@@ -305,9 +340,15 @@ class StackHunt(interfaces.plugins.PluginInterface):
             requirements.BooleanRequirement(
                 name="experimental",
                 description=(
-                    "Enable rules still being tuned (SH03); noisy until the "
-                    "unwinder is validated against WinDbg"
+                    "Enable rules still being tuned: SH03 (return not after a call) "
+                    "and SH09 (call site does not lead to callee)"
                 ),
+                default=False,
+                optional=True,
+            ),
+            requirements.BooleanRequirement(
+                name="no-context-scan",
+                description="Skip SH10 (scanning private memory for staged CONTEXT records)",
                 default=False,
                 optional=True,
             ),
@@ -434,6 +475,69 @@ class StackHunt(interfaces.plugins.PluginInterface):
 
         return code_differs
 
+    @staticmethod
+    def _row(pid, proc_name, tid, finding, pc):
+        return (
+            0,
+            (
+                pid,
+                proc_name,
+                tid if tid is not None else renderers.NotAvailableValue(),
+                finding.rule,
+                finding.severity,
+                finding.frame if finding.frame >= 0 else renderers.NotAvailableValue(),
+                format_hints.Hex(finding.address),
+                pc.module_name(finding.address) or "UNKNOWN",
+                finding.detail,
+            ),
+        )
+
+    def _user_apcs(self, thread):
+        """(NormalRoutine, NormalContext) for each pending user-mode APC."""
+        kernel = self.context.modules[self.config["kernel"]]
+        out = []
+        try:
+            head = thread.Tcb.ApcState.ApcListHead[1]  # [1] = UserMode
+            for apc in head.to_list(
+                kernel.symbol_table_name + constants.BANG + "_KAPC", "ApcListEntry"
+            ):
+                try:
+                    out.append((int(apc.NormalRoutine), int(apc.NormalContext)))
+                except (exceptions.InvalidAddressException, AttributeError, ValueError):
+                    continue
+                if len(out) >= MAX_APCS_PER_THREAD:
+                    break
+        except (exceptions.InvalidAddressException, AttributeError, IndexError):
+            pass
+        return out
+
+    def _scan_contexts(self, pc):
+        """(address, Context) for every plausible CONTEXT in private memory."""
+        sections, total = [], 0
+        for start, size in pc.private_regions():
+            if size > MAX_CONTEXT_SCAN_REGION:
+                continue
+            if total + size > MAX_CONTEXT_SCAN_PER_PROCESS:
+                break
+            sections.append((start, size))
+            total += size
+        found = []
+        if not sections:
+            return found
+        scanner = scanners.BytesScanner(sleepmask.SEGMENT_SIGNATURE)
+        try:
+            hits = list(pc.layer.scan(context=self.context, scanner=scanner, sections=sections))
+        except exceptions.InvalidAddressException:
+            return found
+        for hit in hits:
+            base = hit - sleepmask.SEGMENT_OFFSET
+            if base % 16:  # CONTEXT is 16-byte aligned
+                continue
+            parsed = sleepmask.parse_context(pc.read_mem(base, sleepmask.CONTEXT_PROBE_SIZE))
+            if parsed:
+                found.append((base, parsed))
+        return found
+
     def _generator(self):
         kernel_name = self.config["kernel"]
         filter_func = pslist.PsList.create_pid_filter(self.config.get("pid", None))
@@ -464,6 +568,12 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 )
                 continue
             code_differs = self._make_code_differs(module_index, pid, pc)
+
+            def call_site_mismatch(caller_ret, callee_rip, _pc=pc):
+                # A call site in private memory is SH01's job, not this rule's.
+                if not _pc.is_image(caller_ret):
+                    return None
+                return _pc.validator.mismatch(caller_ret, callee_rip)
             if not pc.vad_tree_trustworthy:
                 vollog.debug(
                     f"pid {pid}: VAD tree incomplete ({pc.modules_without_vad} "
@@ -476,6 +586,16 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 try:
                     tid = int(thread.Cid.UniqueThread)
                     state = int(thread.Tcb.State)
+                except exceptions.InvalidAddressException:
+                    continue
+                # APCs are checked before the stack: a thread parked with
+                # Foliage-style APCs may have no user context worth walking.
+                for finding in detect.suspicious_apcs(
+                    self._user_apcs(thread), pc.is_image, pc.is_private_unbacked,
+                    pc.symbol_at,
+                ):
+                    yield self._row(pid, proc_name, tid, finding, pc)
+                try:
                     ctx = thread_context.get_user_context(
                         self.context, kernel_name, thread
                     )
@@ -512,24 +632,16 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     has_vad=pc.has_vad if pc.vad_tree_trustworthy else None,
                     in_own_stack=pc.in_own_stack,
                     is_readable=pc.is_readable,
+                    call_site_mismatch=call_site_mismatch,
                 )
                 for finding in findings:
-                    yield (
-                        0,
-                        (
-                            pid,
-                            proc_name,
-                            tid,
-                            finding.rule,
-                            finding.severity,
-                            finding.frame
-                            if finding.frame >= 0
-                            else renderers.NotAvailableValue(),
-                            format_hints.Hex(finding.address),
-                            pc.module_name(finding.address) or "UNKNOWN",
-                            finding.detail,
-                        ),
-                    )
+                    yield self._row(pid, proc_name, tid, finding, pc)
+
+            if not self.config.get("no-context-scan", False):
+                for finding in detect.staged_contexts(
+                    self._scan_contexts(pc), pc.symbol_at, sleepmask.classify_target
+                ):
+                    yield self._row(pid, proc_name, None, finding, pc)
 
         if getattr(self, "_last_stats", None):
             vollog.debug(f"SH07 comparison stats: {self._last_stats}")
