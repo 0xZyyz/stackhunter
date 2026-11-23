@@ -125,6 +125,24 @@ def test_empty_export_map_is_falsy():
     assert pe.ExportMap([(0x10, "X")])
 
 
+def test_image_name_reads_dll_name_from_export_directory():
+    """Regression: on attack3 the PEB list and the VAD file name were both
+    unreadable for ntdll; a DLL's export table still carries its own name."""
+    mem = _build_module([(0x1000, "NtDelayExecution")])
+    name_rva = EXPORT_RVA + 0x600
+    hdr = bytearray(mem.read(IMAGE_BASE + EXPORT_RVA, 0x28))
+    struct.pack_into("<I", hdr, 0x0C, name_rva)
+    mem.write(IMAGE_BASE + EXPORT_RVA, hdr)           # later writes shadow earlier
+    mem._segs.insert(0, mem._segs.pop())
+    mem.write(IMAGE_BASE + name_rva, b"ntdll.dll\x00" + b"\x00" * 128)
+    assert pe.image_name(mem.read, IMAGE_BASE) == "ntdll.dll"
+
+
+def test_image_name_is_none_without_exports():
+    mem = FakeMem()
+    assert pe.image_name(mem.read, IMAGE_BASE) is None
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

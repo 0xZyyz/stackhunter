@@ -207,6 +207,44 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
+### 2026-11-24: third sample (Cobalt Strike beacon stage) - 3 of 3 with --experimental
+
+Zenodo attack3. First default run: 25 HIGH, all false, all on system DLLs, and
+the beacon missed. Fixed in order, each measured:
+
+1. **VAD backing came from the file name.** System DLL regions here had
+   unreadable names, so ntdll/win32u read as "private". Now taken from the
+   kernel's PrivateMemory flag; an unreadable flag is unknown, never private.
+   25 HIGH -> 0. Upstream `suspicious_threads` keeps this bug: 125 findings in
+   62 processes on this image.
+2. **Raw stack scan** found the beacon on powershell 7300 tid 668 at rsp+0xa0,
+   inside malfind's region - but the walk stopped at frame 0: ntdll was not in
+   the process's PEB list.
+3. **Images from the VAD tree** (PE header or image file name), not only the
+   PEB. ntdll then resolved; the walk stopped at KERNELBASE, whose name string
+   was corrupt and header page absent.
+4. **Cross-process image borrowing**: system DLLs share a base per boot, so a
+   missing image page is read through another process mapping it. KERNELBASE
+   and SleepEx's RUNTIME_FUNCTION resolved via pid 2004 - but SleepEx's
+   UNWIND_INFO page is in no process's view of the capture. Exact unwinding
+   cannot reach the beacon.
+5. **SH12 (experimental)**: raw stack slots returning into private memory, only
+   on waiting threads whose walk ended before ntdll's thread root. Catches the
+   beacon. Corroboration: SH12 also fires on attack6's beacon at offsets
+   +0xce3b/+0x19774/+0x1fac6 - identical offsets in attack3, same beacon build.
+
+Also: SH05 rose to 77 once borrowing named more frames. It now stays silent
+when the last frame's unwind data is missing (a capture gap, not a cut stack):
+77 -> 1 on attack3.
+
+| Image | Default | --experimental |
+|---|---|---|
+| attack6 CS injection | caught | caught |
+| attack2 NimPlant | caught (2 processes) | caught |
+| attack3 CS beacon stage | missed (unwind record absent) | **caught (SH12)** |
+| HIGH false positives | **0 / 0 / 0** | SH09: 19 / 1 / 0 |
+| SH12 false positives | - | 2 (Elastic's Go agents, attack6) |
+
 ### 2026-11-24: SH09 forged-stack detection, SH10/SH11 sleep-mask artifacts
 
 Measured against the existing plugins first, to state originality honestly.

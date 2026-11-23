@@ -369,6 +369,49 @@ def test_sh09_stops_at_first_out_of_module_frame():
     assert [h.frame for h in hits] == [1]   # only the anchored pair
 
 
+# ---- SH12 / SH05 gap ---------------------------------------------------------
+
+BEACON = PRIVATE + 0x1CE3B
+
+
+def test_sh12_finds_beacon_return_past_a_stalled_walk():
+    """Regression: attack3 powershell 7300 tid 668. The walk stopped at SleepEx
+    (its unwind record is not in the capture); the beacon return sat at rsp+0xa0."""
+    raw = [(0x0, 0, STACK_LO), (0xA0, BEACON, STACK_LO)]
+    hits = list(detect.raw_stack_returns(raw, True, False, is_image,
+                                         is_unbacked_code, always_call, in_own_stack))
+    assert len(hits) == 1 and hits[0].rule == "SH12" and hits[0].address == BEACON
+
+
+def test_sh12_silent_when_walk_completed():
+    raw = [(0xA0, BEACON, STACK_LO)]
+    assert list(detect.raw_stack_returns(raw, True, True, is_image,
+                                         is_unbacked_code, always_call, in_own_stack)) == []
+
+
+def test_sh12_silent_for_running_threads():
+    raw = [(0xA0, BEACON, STACK_LO)]
+    assert list(detect.raw_stack_returns(raw, False, False, is_image,
+                                         is_unbacked_code, always_call, in_own_stack)) == []
+
+
+def test_sh12_ignores_pointers_into_own_stack_and_non_returns():
+    raw = [(0x10, STACK_ADDR, STACK_LO + 0x100), (0x18, BEACON, STACK_LO)]
+    assert list(detect.raw_stack_returns(raw, True, False, is_image,
+                                         is_unbacked_code, never_call, in_own_stack)) == []
+    hits = list(detect.raw_stack_returns(raw[:1], True, False, is_image,
+                                         is_unbacked_code, always_call, in_own_stack))
+    assert hits == []
+
+
+def test_sh05_silent_when_walk_ended_on_capture_gap():
+    def kernel32(_addr):
+        return "KERNEL32.DLL"
+
+    assert list(detect.truncated_stack([frame(IMAGE)], kernel32, walk_gap=True)) == []
+    assert len(list(detect.truncated_stack([frame(IMAGE)], kernel32))) == 1
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

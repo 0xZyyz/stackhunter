@@ -12,7 +12,7 @@ from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
 from volatility3.plugins.windows import modules, pslist, threads
 from volatility3.plugins.windows.stackhunter import context as thread_context
-from volatility3.plugins.windows.stackhunter import pe, unwind
+from volatility3.plugins.windows.stackhunter import images, pe, unwind
 
 vollog = logging.getLogger(__name__)
 
@@ -111,6 +111,15 @@ class CallStack(interfaces.plugins.PluginInterface):
             except (exceptions.InvalidAddressException, ValueError, AttributeError):
                 name = "<unnamed>"
             entries.append((base, base + size, name))
+        return _ModuleMap(entries)
+
+    @staticmethod
+    def _with_vad_images(modmap: "_ModuleMap", proc, read_mem) -> "_ModuleMap":
+        """Add images the VAD tree maps but the PEB list does not show."""
+        entries = list(modmap._ranges)
+        for start, end, name, _path in images.mapped_images(proc, read_mem):
+            if modmap.find(start) is None:
+                entries.append((start, end + 1, name or "<unnamed>"))
         return _ModuleMap(entries)
 
     @staticmethod
@@ -257,6 +266,12 @@ class CallStack(interfaces.plugins.PluginInterface):
                     return _layer.read(addr, size)
                 except exceptions.InvalidAddressException:
                     return None
+
+            def resolve_module(addr, _m=modmap):
+                hit = _m.find(addr)
+                return hit[0] if hit else None
+
+            modmap = self._with_vad_images(modmap, proc, read_mem)
 
             def resolve_module(addr, _m=modmap):
                 hit = _m.find(addr)

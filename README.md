@@ -46,7 +46,7 @@ vol -p /path/to/stackhunter/plugins -f memory.raw windows.stackhunt
 | `--pid` | both | Filter to specific process IDs |
 | `--max-frames` | both | Frames to unwind per thread (default 256) |
 | `--kernel-stacks` | `callstack` | Also walk each thread's kernel stack |
-| `--experimental` | `stackhunt` | Enable rules still being tuned (SH03, SH09) |
+| `--experimental` | `stackhunt` | Enable rules still being tuned (SH03, SH09, SH12) |
 | `--no-context-scan` | `stackhunt` | Skip SH10's scan of private memory |
 
 ## Example: a sleeping Cobalt Strike beacon
@@ -79,6 +79,7 @@ and SH02, and that address lands inside a region `malfind` independently flags.
 | SH09 | A frame's call site does not lead to the function above it | Forged stacks: ThreadStackSpoofer, SilentMoonwalk (`--experimental`) |
 | SH10 | CONTEXT record staged to call VirtualProtect, NtContinue, SystemFunction032... | Ekko-style sleep masks |
 | SH11 | Pending user APC to NtContinue, or into private memory | Foliage sleep masks, APC injection |
+| SH12 | Raw stack slot returns into private memory where the unwind stopped early | Sleeping beacons past an unrecoverable frame (`--experimental`, heuristic) |
 
 ### Why `malfind` misses what StackHunter catches
 
@@ -112,6 +113,7 @@ where most user memory is absent.
 | Windows 10 x64 kernel crash dump (clean) | no findings | 0 HIGH |
 | Cobalt Strike process injection | detect | **SH01 + SH02 on the beacon thread** |
 | NimPlant v2 process injection | detect | **SH01 + SH02 + SH06 in both injected processes** |
+| Cobalt Strike beacon stage | detect | **SH12 with `--experimental`**; default rules miss it (see below) |
 
 Precision against `malfind` on the Cobalt Strike image:
 
@@ -127,8 +129,9 @@ Against the existing Volatility plugins, on both malicious samples:
 
 | | `malfind` | `suspicious_threads` | `windows.stackhunt` |
 |---|---|---|---|
-| Cobalt Strike (powershell.exe) | found, among 1273 regions | **missed** | **caught** |
+| Cobalt Strike injection (powershell.exe) | found, among 1273 regions | **missed** | **caught** |
 | NimPlant (explorer.exe, msedge.exe) | **missed** | caught | **caught** |
+| Cobalt Strike beacon stage (powershell.exe) | found | 125 findings in 62 processes, none on the beacon thread | **caught** (`--experimental`) |
 
 `suspicious_threads` checks where a thread *started*; the Cobalt Strike beacon
 thread started at an ordinary address, so only its live call stack gives it
@@ -166,7 +169,11 @@ function reports as `module+0xoffset` rather than being mislabelled.
 - **x64 only.** 32-bit and WoW64 stacks are not unwound.
 - Export-based symbols cover a module's public surface; private functions are
   reported as `module+offset`.
-- SH03 and SH09 are off by default. SH09 validates each call site against the
+- On the Cobalt Strike beacon-stage sample the default rules miss the beacon:
+  the thread sleeps in SleepEx, and SleepEx's unwind record is not in the
+  capture in *any* process, so no exact unwind can step past it. The beacon's
+  return address sits two slots up the stack; SH12 reads it there.
+- SH03, SH09 and SH12 are off by default. SH09 validates each call site against the
   frame above it; on two Windows 10 captures it still reports 6 false
   positives, most on the frame just above a system call. Live captures are
   smeared - the kernel's saved registers and the user stack can be copied

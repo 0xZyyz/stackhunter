@@ -103,6 +103,23 @@ def _read_cstr(read_mem, addr, maxlen=128):
     return None
 
 
+def image_name(read_mem, image_base):
+    """The module's own name from its export directory (e.g. "ntdll.dll").
+
+    Used when the loader's records and the VAD's file name are both unreadable:
+    a DLL carries its name inside its own export table. EXEs usually have no
+    exports, so None is common and harmless.
+    """
+    directory = data_directory(read_mem, image_base, 0)
+    if not directory:
+        return None
+    header = read_mem(image_base + directory[0], 0x10)
+    if not header or len(header) < 0x10:
+        return None
+    name_rva = int.from_bytes(header[0x0C:0x10], "little")
+    return _read_cstr(read_mem, image_base + name_rva) if name_rva else None
+
+
 def export_symbols(read_mem, image_base, max_names=65536):
     """Return a sorted list of (function_rva, name) for a module's named exports.
 

@@ -172,7 +172,7 @@ def foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name):
         )
 
 
-def truncated_stack(frames, module_name, min_frames=3):
+def truncated_stack(frames, module_name, min_frames=3, walk_gap=False):
     """SH05: the walk never reaches the ntdll thread root.
 
     A complete user thread stack bottoms out in ntdll. A very short stack that
@@ -181,6 +181,12 @@ def truncated_stack(frames, module_name, min_frames=3):
     indicator to triage, not a verdict.
     """
     if not frames or len(frames) > min_frames:
+        return
+    if walk_gap:
+        # The walk stopped because the last frame's unwind data is missing from
+        # the capture. That is a gap in what we can see, not a cut stack. (With
+        # cross-process image borrowing more frames gained names, and SH05 rose
+        # from 22 to 77 MEDIUM on attack3 - nearly all of them gaps like this.)
         return
     last = frames[-1]
     name = module_name(last.rip)
@@ -340,10 +346,48 @@ def suspicious_apcs(apcs, is_image, is_unbacked_code, symbol_at):
                           "user APC dispatches to a callback in private memory - APC injection")
 
 
+def raw_stack_returns(values, waiting, walk_complete, is_image, is_unbacked_code,
+                      call_preceded, in_own_stack=None, limit=3):
+    """SH12 (experimental): raw stack slots returning into private memory.
+
+    Used only where exact unwinding stopped early on a waiting thread. On
+    attack3 a sleeping Cobalt Strike beacon sat at rsp+0xa0 of a thread whose
+    walk could not pass SleepEx: SleepEx's unwind record is in no process's
+    view of the capture. Reading the stack directly finds it - the technique
+    live tools such as Hunt-Sleeping-Beacons use.
+
+    Heuristic and experimental: a raw slot may be stale, and managed (.NET)
+    threads legitimately return into JIT code in private memory. Guards: the
+    thread must be waiting, the walk incomplete, the value call-preceded and
+    not inside the thread's own stack.
+
+    ``values`` is an iterable of (offset, value, rsp_of_slot).
+    """
+    if not waiting or walk_complete:
+        return
+    seen = set()
+    for offset, value, slot_rsp in values:
+        if value in seen or not value:
+            continue
+        if is_image(value) or not is_unbacked_code(value) or not call_preceded(value):
+            continue
+        if in_own_stack is not None and in_own_stack(value, slot_rsp):
+            continue
+        seen.add(value)
+        yield Finding(
+            "SH12", "MEDIUM", -1, value,
+            f"raw stack slot rsp+{offset:#x} holds a call-preceded return into "
+            "private memory (heuristic: the unwind stopped before reaching it)",
+        )
+        if len(seen) >= limit:
+            return
+
+
 def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
             call_preceded, module_name, include_experimental=False,
             code_differs=None, has_vad=None, is_readable=None,
-            in_own_stack=None, call_site_mismatch=None):
+            in_own_stack=None, call_site_mismatch=None,
+            walk_gap=False, walk_complete=True, raw_stack=None):
     """Run every rule for one thread and return the findings, highest first.
 
     ``include_experimental`` enables rules that are not yet quiet enough on a
@@ -367,7 +411,7 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     findings += list(
         foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name)
     )
-    findings += list(truncated_stack(frames, module_name))
+    findings += list(truncated_stack(frames, module_name, walk_gap=walk_gap))
     findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))
     if code_differs is not None:
         findings += list(modified_module_code(frames, code_differs))
@@ -377,6 +421,10 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     # copied moments apart) leaves the stack slot overwritten.
     if include_experimental and call_site_mismatch is not None:
         findings += list(spoofed_call_sites(frames, call_site_mismatch, is_image))
+    if include_experimental and raw_stack is not None:
+        findings += list(raw_stack_returns(
+            raw_stack, waiting, walk_complete, is_image, is_unbacked_code,
+            call_preceded, in_own_stack))
     if has_vad is not None and is_readable is not None:
         findings += list(
             vadless_execution(frames, has_vad, is_readable, call_preceded, module_name)

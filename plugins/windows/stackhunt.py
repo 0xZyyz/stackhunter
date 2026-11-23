@@ -13,7 +13,7 @@ from volatility3.framework.objects import utility
 from volatility3.framework.renderers import format_hints
 from volatility3.plugins.windows import pslist, threads, vadinfo
 from volatility3.plugins.windows.stackhunter import context as thread_context
-from volatility3.plugins.windows.stackhunter import callsite, detect, pe, sleepmask, unwind
+from volatility3.plugins.windows.stackhunter import callsite, detect, images, pe, sleepmask, unwind
 
 vollog = logging.getLogger(__name__)
 
@@ -34,7 +34,12 @@ MAX_MODULES_WITHOUT_VAD = 1
 # (a browser's, say) cannot dominate the run.
 MAX_CONTEXT_SCAN_REGION = 64 * 1024 * 1024
 MAX_CONTEXT_SCAN_PER_PROCESS = 512 * 1024 * 1024
-MAX_APCS_PER_THREAD = 64    # a lone reference could itself be the stomped one
+MAX_APCS_PER_THREAD = 64
+
+# Image pages missing from one process are borrowed from another process that
+# maps the same image at the same base (system DLLs share a base per boot).
+RAW_STACK_SCAN = 0x800       # bytes of stack read by SH12
+IMAGE_BORROW_LAYERS = 128  # each page is tried once; results (hit or miss) are cached    # a lone reference could itself be the stomped one
 
 
 class _Ranges:
@@ -65,8 +70,11 @@ class _Ranges:
 class _ProcContext:
     """Per-process memory reader, module ranges and VAD backing information."""
 
-    def __init__(self, context, kernel_name, proc):
+    def __init__(self, context, kernel_name, proc, image_index=None):
         self.ok = False
+        self._context = context
+        self._image_index = image_index or {}
+        self._borrow_cache = {}
         self.layer = None
         self.module_count = 0
         self.modules = _Ranges([])
@@ -81,12 +89,33 @@ class _ProcContext:
         except exceptions.InvalidAddressException:
             return
         self.layer = context.layers[layer_name]
-        module_entries = self._module_ranges(proc)
+        self._layer_name = layer_name
+        peb_entries = self._module_ranges(proc)
+        self.vads = _Ranges(self._vad_ranges(context, kernel_name, proc))
+        # SH08's completeness check compares the PEB list against the VAD tree,
+        # so it must see the PEB list alone; VAD-derived images would match the
+        # tree trivially and hide the very gaps it measures.
+        (self.vad_coverage, self.ntdll_in_vads,
+         self.modules_without_vad) = self._vad_coverage(peb_entries)
+        # Everything else resolves modules from the PEB *and* the VAD tree, so
+        # an unreadable or tampered PEB list cannot hide ntdll from the unwinder.
+        module_entries = images.merge(peb_entries, images.mapped_images(proc, self.read_mem_local))
+        # A mapped region starting at a base where other processes have a known
+        # image *is* that image, even when this process cannot read its name or
+        # header (attack3: KERNELBASE's name string was corrupt, header absent).
+        known = [
+            (start, end, None, None)
+            for start, end, (backed, _x, _p) in self.vads._ranges
+            if backed and start in self._image_index
+        ]
+        module_entries = images.merge(module_entries, known)
+        module_entries = [
+            (s, e, (b, n or self._image_index.get(b, {}).get("name"), sz,
+                    pth or self._image_index.get(b, {}).get("path")))
+            for s, e, (b, n, sz, pth) in module_entries
+        ]
         self.module_count = len(module_entries)
         self.modules = _Ranges(module_entries)
-        self.vads = _Ranges(self._vad_ranges(context, kernel_name, proc))
-        (self.vad_coverage, self.ntdll_in_vads,
-         self.modules_without_vad) = self._vad_coverage(module_entries)
         self.ok = True
 
     @staticmethod
@@ -148,11 +177,17 @@ class _ProcContext:
                     end = int(vad.get_end())
                 except (exceptions.InvalidAddressException, AttributeError):
                     continue
+                # "Backed" must come from the kernel's own PrivateMemory flag,
+                # not from whether a file name happens to be readable. On the
+                # attack3 image system DLL regions (PAGE_EXECUTE_WRITECOPY,
+                # PrivateMemory=0) had unreadable names, so name-based backing
+                # called ntdll and win32u "private" and raised 25 HIGH false
+                # positives. If even the flag cannot be read, the region is
+                # unknown, and unknown is never reported as private.
                 try:
-                    name = vad.get_file_name()
-                    backed = isinstance(name, str) and bool(name)
+                    backed = not bool(vad.get_private_memory())
                 except Exception:
-                    backed = False
+                    backed = True
                 executable = False
                 protection_name = "unknown"
                 if protect_values is not None:
@@ -174,11 +209,53 @@ class _ProcContext:
         return out
 
     # --- predicates handed to the detection rules ------------------------- #
-    def read_mem(self, addr, size):
+    def read_mem_local(self, addr, size):
+        """Read from this process only. Used where borrowing would defeat the
+        rule: SH07 compares this process's code against others, and SH08 asks
+        whether memory is mapped *here*."""
         try:
             return self.layer.read(addr, size)
         except exceptions.InvalidAddressException:
             return None
+
+    def read_mem(self, addr, size):
+        """Read, falling back to another process for missing image pages.
+
+        System DLLs map at the same base in every process for a boot session and
+        their code, headers and unwind tables are shared, read-only pages. When
+        a capture lacks one of those pages in this process, the identical page
+        is often present through another (attack3: KERNELBASE's header was
+        readable in 5 of the 90 processes mapping it, and that is what lets the
+        unwinder step past SleepEx to a sleeping beacon).
+        """
+        data = self.read_mem_local(addr, size)
+        if data is not None or not self._image_index:
+            return data
+        hit = self.modules.find(addr)
+        if not hit:
+            return None
+        entry = self._image_index.get(hit[0])
+        if not entry:
+            return None
+        page = addr >> 12
+        if page in self._borrow_cache:
+            donor = self._borrow_cache[page]
+            if donor is None:
+                return None  # already known to be absent from the capture
+            candidates = [donor]
+        else:
+            candidates = entry["good"] + entry["other"]
+        for layer_name in candidates[:IMAGE_BORROW_LAYERS]:
+            if layer_name == self._layer_name:
+                continue
+            try:
+                data = self._context.layers[layer_name].read(addr, size)
+            except exceptions.InvalidAddressException:
+                continue
+            self._borrow_cache[page] = layer_name
+            return data
+        self._borrow_cache[page] = None
+        return None
 
     def resolve_module(self, addr):
         hit = self.modules.find(addr)
@@ -262,12 +339,32 @@ class _ProcContext:
         return [(start, end - start + 1)
                 for start, end, (backed, _x, _p) in self.vads._ranges if not backed]
 
+    def walk_ended_on_gap(self, frames):
+        """True when the last frame's unwind data is missing from the capture."""
+        last = frames[-1]
+        base = self.resolve_module(last.rip)
+        if base is None:
+            return True
+        if unwind.find_exception_dir(self.read_mem, base) is None:
+            return True
+        func = unwind.lookup_runtime_function(self.read_mem, base, last.rip - base)
+        return func is not None and self.read_mem(base + func.unwind_rva, 4) is None
+
+    def raw_stack(self, rsp, size=RAW_STACK_SCAN):
+        """(offset, value, rsp) for each qword in the top ``size`` bytes."""
+        data = self.read_mem_local(rsp, size)
+        if not data:
+            return []
+        return [(off, int.from_bytes(data[off:off + 8], "little"), rsp)
+                for off in range(0, len(data) - 7, 8)]
+
     def has_vad(self, addr):
         """True when the kernel's VAD tree records this address at all."""
         return self.vads.find(addr) is not None
 
     def is_readable(self, addr):
-        return self.read_mem(addr, 1) is not None
+        # Local only: SH08 asks whether the memory is mapped in *this* process.
+        return self.read_mem_local(addr, 1) is not None
 
     def is_private_unbacked(self, addr):
         """Committed memory not backed by a mapped file, at ANY protection.
@@ -340,8 +437,8 @@ class StackHunt(interfaces.plugins.PluginInterface):
             requirements.BooleanRequirement(
                 name="experimental",
                 description=(
-                    "Enable rules still being tuned: SH03 (return not after a call) "
-                    "and SH09 (call site does not lead to callee)"
+                    "Enable rules still being tuned: SH03 (return not after a call), "
+                    "SH09 (call site does not lead to callee), SH12 (raw stack scan)"
                 ),
                 default=False,
                 optional=True,
@@ -369,6 +466,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
         still needs somewhere to compare against.
         """
         index = {}
+        image_index = {}  # base -> {"name", "path", "size", "good": [...], "other": [...]}
         for proc in pslist.PsList.list_processes(
             context=self.context, kernel_module_name=kernel_name
         ):
@@ -381,14 +479,24 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 mods = proc.load_order_modules()
             except exceptions.InvalidAddressException:
                 continue
+            layer = self.context.layers[layer_name]
             for mod in mods:
                 try:
                     base = int(mod.DllBase)
                     path = mod.FullDllName.get_string()
+                    size = int(mod.SizeOfImage)
                 except (exceptions.InvalidAddressException, ValueError, AttributeError):
                     continue
                 if not base or not path:
                     continue
+                entry = image_index.setdefault(base, {
+                    "name": path.rsplit("\\", 1)[-1], "path": path, "size": size,
+                    "good": [], "other": []})
+                try:
+                    readable = layer.read(base, 2) == b"MZ"
+                except exceptions.InvalidAddressException:
+                    readable = False
+                entry["good" if readable else "other"].append(layer_name)
                 # Two mappings are the same binary only if they come from the
                 # same file. Name and size are not enough: OneDrive ships its own
                 # MSVCP140.dll with exactly the SizeOfImage of System32's copy,
@@ -397,6 +505,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 if len(copies) < REF_PROCESS_LIMIT:
                     copies.append((pid, base, layer_name))
         vollog.debug(f"module reference index: {len(index)} distinct modules")
+        self._image_index = image_index
         return index
 
     def _make_code_differs(self, index, pid, pc):
@@ -435,7 +544,9 @@ class StackHunt(interfaces.plugins.PluginInterface):
             if not ranges or not any(lo <= rva < hi for lo, hi in ranges):
                 cache[key] = None
                 return None
-            mine = pc.read_mem(addr, CODE_SAMPLE_BYTES)
+            # Local only: borrowing another process's copy would compare that
+            # copy with itself and hide exactly the divergence SH07 looks for.
+            mine = pc.read_mem_local(addr, CODE_SAMPLE_BYTES)
             if not mine or len(mine) < CODE_SAMPLE_BYTES:
                 cache[key] = None
                 return None
@@ -556,7 +667,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
             except exceptions.InvalidAddressException:
                 continue
 
-            pc = _ProcContext(self.context, kernel_name, proc)
+            pc = _ProcContext(self.context, kernel_name, proc, self._image_index)
             if not pc.ok:
                 continue
             if not pc.module_count:
@@ -619,6 +730,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 except (exceptions.InvalidAddressException, AttributeError, ValueError):
                     start_address = 0
 
+                experimental = self.config.get("experimental", False)
                 findings = detect.run_all(
                     frames,
                     state == THREAD_STATE_WAITING,
@@ -633,6 +745,9 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     in_own_stack=pc.in_own_stack,
                     is_readable=pc.is_readable,
                     call_site_mismatch=call_site_mismatch,
+                    walk_gap=pc.walk_ended_on_gap(frames),
+                    walk_complete=(pc.module_name(frames[-1].rip) or "").lower() == "ntdll.dll",
+                    raw_stack=pc.raw_stack(ctx.rsp) if experimental else None,
                 )
                 for finding in findings:
                     yield self._row(pid, proc_name, tid, finding, pc)
