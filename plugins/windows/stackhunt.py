@@ -37,6 +37,15 @@ class _Ranges:
         self._ranges = sorted(entries)
         self._starts = [start for start, _end, _payload in self._ranges]
 
+    def find_range(self, addr):
+        """Return the (start, end) of the range containing addr, or None."""
+        i = bisect.bisect_right(self._starts, addr) - 1
+        if 0 <= i < len(self._ranges):
+            start, end, _payload = self._ranges[i]
+            if start <= addr <= end:
+                return start, end
+        return None
+
     def find(self, addr):
         i = bisect.bisect_right(self._starts, addr) - 1
         if 0 <= i < len(self._ranges):
@@ -104,7 +113,7 @@ class _ProcContext:
 
     @staticmethod
     def _vad_ranges(context, kernel_name, proc):
-        """(start, end, (backed, executable)) for every VAD in the process.
+        """(start, end, (backed, executable, protection)) for every VAD.
 
         ``backed`` means the region maps a file; ``executable`` means its
         protection grants EXECUTE. Both matter: the stack and heap are private
@@ -136,18 +145,20 @@ class _ProcContext:
                 except Exception:
                     backed = False
                 executable = False
+                protection_name = "unknown"
                 if protect_values is not None:
                     try:
                         protection = vad.get_protection(
                             protect_values, vadinfo.winnt_protections
                         )
+                        protection_name = protection
                         executable = "EXECUTE" in str(protection).upper()
                     except Exception:
                         executable = False
-                out.append((start, end, (backed, executable)))
+                out.append((start, end, (backed, executable, str(protection_name))))
         except (exceptions.InvalidAddressException, AttributeError):
             pass
-        unbacked = sum(1 for _s, _e, (b, x) in out if x and not b)
+        unbacked = sum(1 for _s, _e, (b, x, _p) in out if x and not b)
         vollog.debug(
             f"VADs: {len(out)} total, {unbacked} executable and not file-backed"
         )
@@ -223,12 +234,42 @@ class _ProcContext:
     def is_readable(self, addr):
         return self.read_mem(addr, 1) is not None
 
+    def is_private_unbacked(self, addr):
+        """Committed memory not backed by a mapped file, at ANY protection.
+
+        A VAD records the protection the region was *allocated* with, not what
+        it is now. Loaders allocate RW, write the implant, then VirtualProtect
+        it to RX - the VAD keeps saying PAGE_READWRITE forever. NimPlant in the
+        attack2 image sat in exactly such a region, sleeping inside it, and
+        every EXECUTE-gated rule (and malfind) missed it. Where there is direct
+        evidence of execution - a return address, a thread start address - the
+        VAD's protection must not be allowed to veto it.
+        """
+        hit = self.vads.find(addr)
+        return hit is not None and not hit[0]
+
+    def vad_protection(self, addr):
+        hit = self.vads.find(addr)
+        return hit[2] if hit else None
+
+    def in_own_stack(self, addr, rsp):
+        """True when addr lies in the same VAD as the thread's stack pointer.
+
+        Stacks are private memory too, and stale return-address-shaped values
+        on the stack are the classic false positive for a private-memory rule.
+        Nothing legitimately returns into its own stack.
+        """
+        if not rsp:
+            return False
+        region = self.vads.find_range(addr)
+        return region is not None and region == self.vads.find_range(rsp)
+
     def is_unbacked_code(self, addr):
         """Committed, executable and not backed by a mapped file."""
         hit = self.vads.find(addr)
         if hit is None:
             return False
-        backed, executable = hit
+        backed, executable, _protection = hit
         return executable and not backed
 
     def call_preceded(self, addr):
@@ -463,12 +504,13 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     state == THREAD_STATE_WAITING,
                     start_address,
                     pc.is_image,
-                    pc.is_unbacked_code,
+                    pc.is_private_unbacked,
                     pc.call_preceded,
                     pc.module_name,
                     include_experimental=self.config.get("experimental", False),
                     code_differs=code_differs,
                     has_vad=pc.has_vad if pc.vad_tree_trustworthy else None,
+                    in_own_stack=pc.in_own_stack,
                     is_readable=pc.is_readable,
                 )
                 for finding in findings:

@@ -67,14 +67,34 @@ and SH02, and that address lands inside a region `malfind` independently flags.
 
 | ID | Rule | Catches |
 |---|---|---|
-| SH01 | Frame returns into executable private memory | Shellcode, reflective loading |
-| SH02 | Waiting thread with an executable private frame in its wait chain | Sleep-obfuscated beacons |
+| SH01 | Frame returns into private memory, not a mapped image | Shellcode, reflective loading |
+| SH02 | Waiting thread with a private-memory frame in its wait chain | Sleeping implants and beacons |
 | SH03 | Return address not preceded by a `call` | Stack spoofing (`--experimental`) |
 | SH04 | Kernel entry from outside ntdll/win32u | Direct and indirect syscalls |
 | SH05 | Stack does not reach the ntdll thread root | Truncation, thread hijacking |
-| SH06 | Thread start address in executable private memory | Injected threads |
+| SH06 | Thread start address in private memory | Injected threads |
 | SH07 | Frame executes code differing from the same module in other processes | Module stomping, patched code |
 | SH08 | Frame executes from memory no VAD describes | VAD unlinking, process hollowing |
+
+### Why `malfind` misses what StackHunter catches
+
+A VAD records the protection a region was **allocated** with, not its current
+protection. Modern loaders allocate memory `PAGE_READWRITE`, write the implant,
+then `VirtualProtect` it to executable -- and the VAD keeps reading
+`PAGE_READWRITE` forever. Any detection that asks the VAD "is this executable?"
+is blind to that pattern by construction. `malfind` asks exactly that question.
+
+StackHunter doesn't ask. A call-preceded return address into private memory is
+direct evidence that code there *executed* -- it made a call, and something is
+waiting to return into it. On the NimPlant sample, the implant sat in an 864 KiB
+region its VAD recorded as `PAGE_READWRITE`; `malfind` reported nothing, while
+StackHunter recovered the sleeping thread:
+
+```
+0  ntdll.dll!ZwDelayExecution+0x14   exact
+1  KERNELBASE.dll!SleepEx+0x9e       exact
+3  0x80509f9                         exact   <- NimPlant, VAD says RW
+```
 
 Every rule requires **positive** evidence. Memory that cannot be read is never
 scored as suspicious -- a distinction that matters enormously on crash dumps,
@@ -87,7 +107,7 @@ where most user memory is absent.
 | Windows 10 19041, raw (clean) | no findings | 0 HIGH |
 | Windows 10 x64 kernel crash dump (clean) | no findings | 0 HIGH |
 | Cobalt Strike process injection | detect | **SH01 + SH02 on the beacon thread** |
-| NimPlant v2 process injection | detect | **missed** (see PLAN.md) |
+| NimPlant v2 process injection | detect | **SH01 + SH02 + SH06 in both injected processes** |
 
 Precision against `malfind` on the Cobalt Strike image:
 

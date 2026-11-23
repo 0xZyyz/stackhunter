@@ -10,7 +10,11 @@ separate from how the evidence was gathered.
 
 Predicates supplied by the caller:
     is_image(addr)          -> inside a loaded module (image-backed)
-    is_unbacked_code(addr)  -> in a committed, executable, non-file-backed
+    is_unbacked_code(addr)  -> in committed, non-file-backed (private) memory,
+                               at ANY protection. VAD protection is fixed at
+                               allocation time, so an RW-then-RX implant reads
+                               as PAGE_READWRITE forever; it cannot veto direct
+                               evidence of execution. (Previously: executable,
                                region. Executability matters: the stack and the
                                heap are private too, but a return address can
                                never legitimately point at them, so requiring
@@ -42,46 +46,69 @@ THREAD_ROOT_MODULE = "ntdll.dll"
 MANAGED_MODULES = frozenset({"clr.dll", "coreclr.dll", "mscorwks.dll"})
 
 
-def unbacked_frames(frames, is_image, is_unbacked_code, call_preceded):
-    """SH01: a frame returns into executable memory with no backing image.
+def _returns_into_private(frame, is_image, is_unbacked_code, call_preceded,
+                          in_own_stack):
+    """True when a return frame lands in private memory as genuine code.
+
+    Three conditions, each carrying weight:
+      * private, non-file-backed memory (at ANY protection - see module doc);
+      * the bytes before the address are a CALL, so it is a real return
+        address rather than a value the walk popped by mistake;
+      * it is not the thread's own stack, the classic source of
+        return-address-shaped garbage in private memory.
+    """
+    rip = frame.rip
+    if is_image(rip) or not is_unbacked_code(rip) or not call_preceded(rip):
+        return False
+    if in_own_stack is not None and in_own_stack(rip, frame.rsp):
+        return False
+    return True
+
+
+def unbacked_frames(frames, is_image, is_unbacked_code, call_preceded,
+                    in_own_stack=None):
+    """SH01: a frame returns into private memory, not a mapped image.
 
     Legitimate return addresses live inside a mapped module. A return into a
-    private executable region means the code was written into memory at run
-    time. Requiring call_preceded keeps stale stack data from being counted as
-    a frame.
+    private region means code was written into memory at run time and has
+    executed - it called out, and something is waiting to return into it.
 
-    Managed processes also JIT into private executable memory, so hits inside a
-    .NET process still need triage rather than being treated as a verdict.
+    The VAD's protection is deliberately not consulted: it is fixed at
+    allocation time, and RW-then-RX loaders leave it reading PAGE_READWRITE.
+
+    Managed processes JIT into private memory too, so hits inside a .NET
+    process still need triage rather than being treated as a verdict.
     """
     for i, frame in enumerate(frames):
         if i == 0:
             continue
-        rip = frame.rip
-        if not is_image(rip) and is_unbacked_code(rip) and call_preceded(rip):
+        if _returns_into_private(frame, is_image, is_unbacked_code,
+                                 call_preceded, in_own_stack):
             yield Finding(
-                "SH01", "HIGH", i, rip,
-                "return target is executable private memory, not a mapped image",
+                "SH01", "HIGH", i, frame.rip,
+                "return target is private memory, not a mapped image",
             )
 
 
 def sleeping_with_unbacked(frames, waiting, is_image, is_unbacked_code,
-                           call_preceded):
-    """SH02: a waiting thread whose chain passes through unbacked code.
+                           call_preceded, in_own_stack=None):
+    """SH02: a waiting thread whose chain passes through private code.
 
-    A thread parked in a wait while part of its stack points at private
-    executable memory is the shape left by periodic-sleep implementations that
-    stay resident between wakeups.
+    A thread parked in a wait while part of its stack returns into private
+    memory is the shape left by periodic-sleep implants that stay resident
+    between wakeups. Both the Cobalt Strike and NimPlant samples present as
+    ZwDelayExecution -> SleepEx -> <implant>.
     """
     if not waiting:
         return
     for i, frame in enumerate(frames):
         if i == 0:
             continue
-        rip = frame.rip
-        if not is_image(rip) and is_unbacked_code(rip) and call_preceded(rip):
+        if _returns_into_private(frame, is_image, is_unbacked_code,
+                                 call_preceded, in_own_stack):
             yield Finding(
-                "SH02", "HIGH", i, rip,
-                "waiting thread with an executable private frame in its wait chain",
+                "SH02", "HIGH", i, frame.rip,
+                "waiting thread with a private-memory frame in its wait chain",
             )
             return
 
@@ -243,7 +270,8 @@ def unbacked_start_address(start_address, is_image, is_unbacked_code):
 
 def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
             call_preceded, module_name, include_experimental=False,
-            code_differs=None, has_vad=None, is_readable=None):
+            code_differs=None, has_vad=None, is_readable=None,
+            in_own_stack=None):
     """Run every rule for one thread and return the findings, highest first.
 
     ``include_experimental`` enables rules that are not yet quiet enough on a
@@ -251,11 +279,13 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     """
     findings = []
     findings += list(
-        unbacked_frames(frames, is_image, is_unbacked_code, call_preceded)
+        unbacked_frames(frames, is_image, is_unbacked_code, call_preceded,
+                        in_own_stack)
     )
     findings += list(
         sleeping_with_unbacked(
-            frames, waiting, is_image, is_unbacked_code, call_preceded
+            frames, waiting, is_image, is_unbacked_code, call_preceded,
+            in_own_stack,
         )
     )
     if include_experimental:

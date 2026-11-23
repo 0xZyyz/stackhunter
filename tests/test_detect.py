@@ -18,8 +18,9 @@ import detect  # noqa: E402
 import unwind  # noqa: E402
 
 IMAGE = 0x7FF800000000      # inside a "loaded module"
-PRIVATE = 0x1F0000000       # private, executable, non-image region
-EXEC_DATA = 0x1F0009000     # private but NOT executable (stack/heap)
+PRIVATE = 0x1F0000000       # private, non-image region (any VAD protection)
+STACK_LO, STACK_HI = 0x1F0008000, 0x1F000FFFF   # the thread's own stack region
+STACK_ADDR = 0x1F0009000    # a return-address-shaped value on that stack
 NTDLL = IMAGE + 0x1000
 
 
@@ -32,9 +33,16 @@ def is_image(addr):
 
 
 def is_unbacked_code(addr):
-    """Private AND executable. EXEC_DATA models private non-executable memory
-    (stack/heap), which must never be mistaken for a frame."""
-    return not is_image(addr) and addr != EXEC_DATA
+    """Private, non-file-backed memory at ANY protection - mirrors the plugin.
+
+    It used to model "private AND executable", which made the old regression
+    test pass by testing this fixture rather than the plugin.
+    """
+    return not is_image(addr)
+
+
+def in_own_stack(addr, rsp):
+    return STACK_LO <= addr <= STACK_HI and STACK_LO <= rsp <= STACK_HI
 
 
 def module_name(addr):
@@ -127,16 +135,39 @@ def test_run_all_sorts_high_severity_first():
     assert {"SH01", "SH02", "SH06"} <= rules
 
 
-def test_sh01_ignores_non_executable_private_memory():
-    """Regression: stack/heap addresses are private but not code.
+def test_sh01_ignores_returns_into_own_stack():
+    """Regression: stale return-address-shaped values on the thread's stack.
 
-    Before requiring EXECUTE, a clean baseline produced a flood of SH01 hits on
-    stack and heap pointers left behind in unwound frames.
+    The first clean baseline flooded with SH01 hits on stack pointers. The
+    guard was "require EXECUTE" - which NimPlant proved wrong (next test) - so
+    the guard is now: nothing legitimately returns into its own stack.
     """
-    frames = [frame(NTDLL), frame(EXEC_DATA)]
-    assert list(
-        detect.unbacked_frames(frames, is_image, is_unbacked_code, always_call)
-    ) == []
+    stack_frame = unwind.Frame(STACK_ADDR, STACK_LO + 0x100, 0, "exact")
+    frames = [frame(NTDLL), stack_frame]
+    assert list(detect.unbacked_frames(
+        frames, is_image, is_unbacked_code, always_call, in_own_stack)) == []
+
+
+def test_sh01_flags_rw_private_memory_nimplant():
+    """Regression: NimPlant slept in a region whose VAD reads PAGE_READWRITE.
+
+    The loader allocated it RW and flipped it to RX; the VAD keeps the
+    allocation-time value. A call-preceded return frame there is direct
+    evidence of execution, so VAD protection must not veto it. The EXECUTE
+    gate missed this sample, as does malfind.
+    """
+    frames = [frame(NTDLL), frame(PRIVATE)]
+    hits = list(detect.unbacked_frames(
+        frames, is_image, is_unbacked_code, always_call, in_own_stack))
+    assert len(hits) == 1 and hits[0].rule == "SH01"
+
+
+def test_sh02_flags_sleeping_rw_implant():
+    """The NimPlant thread: waiting, returning into RW-recorded private code."""
+    frames = [frame(NTDLL), frame(PRIVATE)]
+    hits = list(detect.sleeping_with_unbacked(
+        frames, True, is_image, is_unbacked_code, always_call, in_own_stack))
+    assert len(hits) == 1 and hits[0].rule == "SH02"
 
 
 def test_sh01_requires_call_preceded_target():

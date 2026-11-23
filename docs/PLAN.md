@@ -207,6 +207,58 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
+### 2026-11-23: NimPlant DETECTED - true-positive rate 2 of 2
+
+The attack2 miss is solved, and it was never a capture problem.
+
+A raw byte search found the Nim runtime string `fatal.nim` 16 times in attack2
+and 0 times in the Cobalt Strike control, so the implant *was* resident.
+`windows.vadyarascan` placed it in **explorer.exe** (and msedge.exe), in an
+864 KiB private region at 0x8050000 whose VAD reads **PAGE_READWRITE**.
+
+`windows.callstack` had recovered the implant thread all along:
+
+```
+TID 2868  0  ntdll!ZwDelayExecution+0x14   exact
+          1  KERNELBASE!SleepEx+0x9e       exact
+          3  0x80509f9                     exact   <- inside the RW region
+```
+
+The same shape as the Cobalt Strike beacon. SH01/SH02/SH06 discarded it because
+they required the VAD to say EXECUTE.
+
+**Root cause: a VAD records allocation-time protection, not current
+protection.** RW-then-RX loaders leave it reading PAGE_READWRITE forever.
+`malfind` asks the VAD the same question and misses the implant the same way.
+
+Fix: for return frames and thread start addresses, require private memory at
+*any* protection. A call-preceded return address is direct evidence of
+execution and the VAD cannot veto it. The EXECUTE gate had been doing a second
+job - blocking stale stack pointers, the first-week flood - so it is replaced
+by a targeted guard: nothing returns into its own stack (same VAD as RSP).
+
+Result:
+
+| Image | Findings (HIGH) |
+|---|---|
+| attack2 NimPlant | explorer.exe 2868 and msedge.exe 7880: SH01+SH02+SH06 each |
+| attack6 Cobalt Strike | powershell.exe 14704: SH01+SH02, unchanged |
+| False positives | **none on either image** |
+
+The two NimPlant copies corroborate each other: each thread starts at its
+region base and sleeps returning to base+0x9f9 - the same implant, the same
+function, at the same offset. Both processes also hold the C2 socket to
+192.168.135.57:8070 and contain `fatal.nim`.
+
+The earlier stomping, hollowing and capture-smear explanations were all wrong.
+Each was inferred from what a VAD-based view could not see. The bytes and the
+stack were right the whole time.
+
+A stale test had to go: `test_sh01_ignores_non_executable_private_memory`
+passed because its fixture hard-coded "private AND executable", so it tested
+the fixture, not the plugin. Replaced by a stack-guard regression and a
+NimPlant regression. 35 tests.
+
 ### 2026-11-23: SH08, and three more "unobservable is not absent" fixes
 
 **SH08** - a frame executes from memory no VAD describes. Targets VAD unlinking
