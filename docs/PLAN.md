@@ -76,11 +76,11 @@ open-source tooling inside isolated lab VMs.
 
 | Dates | Milestone |
 |---|---|
-| Oct 30 – Nov 2 | **M0** lab VMs, first crash dump, WinDbg diff pipeline, request CLA |
-| Nov 3 – 16 | **M1** unwinder + x64 user stacks, ≥95% WinDbg agreement |
-| Nov 17 – 23 | **M2** kernel stacks, kernel→user transition, symbols, renderers |
-| Nov 24 – Dec 7 | **M3** SH01–SH06, malicious samples, zero FPs on baseline |
-| Dec 8 – 14 | **M4** write-up, docs, demo |
+| Oct 30 to Nov 2 | **M0** lab VMs, first crash dump, WinDbg diff pipeline, request CLA |
+| Nov 3 to 16 | **M1** unwinder + x64 user stacks, ≥95% WinDbg agreement |
+| Nov 17 to 23 | **M2** kernel stacks, kernel→user transition, symbols, renderers |
+| Nov 24 to Dec 7 | **M3** SH01-SH06, malicious samples, zero FPs on baseline |
+| Dec 8 to 14 | **M4** write-up, docs, demo |
 | ~Dec 15 | Submit |
 | Stretch | WoW64 stacks, upstream PR building on #1816 |
 
@@ -100,7 +100,7 @@ thread. Smoke test on a Windows 10 19041 x64 image (1111 threads, 3.7 s):
 
 ### 2026-11-06: x64 unwinder + symbolized stack walk
 
-Added `stackhunter/unwind.py` — a Volatility-independent x64 table unwinder:
+Added `stackhunter/unwind.py`, a Volatility-independent x64 table unwinder:
 `.pdata` exception-directory lookup, full `UNWIND_INFO` opcode replay
 (`PUSH_NONVOL`, `ALLOC_SMALL/LARGE`, `SET_FPREG`, `SAVE_NONVOL[_FAR]`,
 `SAVE_XMM128[_FAR]`, `PUSH_MACHFRAME`), chained-info recursion, and leaf

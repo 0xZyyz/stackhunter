@@ -6,40 +6,140 @@ images, built on [Volatility 3](https://github.com/volatilityfoundation/volatili
 Volatility 3 can tell you where a Windows thread *started*, but not what it is
 *doing*. StackHunter unwinds every thread's user- and kernel-mode call stack
 from a memory image using the x64 exception directory (`.pdata` /
-`UNWIND_INFO`), the same metadata Windows and WinDbg use, and builds detections
-on top of it for techniques that hide from `malfind`: sleep obfuscation, call
-stack spoofing, direct syscalls and unbacked execution.
+`UNWIND_INFO`) -- the same metadata Windows and WinDbg use -- and builds
+detections on top of it.
 
-> **Status:** early development, targeting the 2026 Volatility Plugin Contest.
-> See [docs/PLAN.md](docs/PLAN.md) for the roadmap.
+The premise: `malfind` asks *"is there suspicious memory?"*. StackHunter asks
+*"is anything executing from it?"*. Requiring an execution path is what
+separates a beacon from a JIT compiler.
+
+> **Status:** active development, targeting the 2026 Volatility Plugin Contest.
+> Roadmap and full validation log in [docs/PLAN.md](docs/PLAN.md).
 
 ## Plugins
 
-| Plugin | Status | Description |
-|---|---|---|
-| `windows.callstack` | thread context recovery | Per-thread call stacks (user + kernel) |
-| `windows.stackhunt` | planned | Detections built on `windows.callstack` |
+| Plugin | Description |
+|---|---|
+| `windows.callstack` | Per-thread call stacks, user and kernel mode, with module!function+offset symbols |
+| `windows.stackhunt` | Detections (SH01-SH07) built on the recovered stacks |
 
 ## Usage
 
-Requires Volatility 3 ≥ 2.28.2 and an x64 Windows memory image.
+Requires Volatility 3 >= 2.28.2 and an **x64** Windows memory image.
 
-```
+```sh
+# Full call stacks for every thread
 vol -p /path/to/stackhunter/plugins -f memory.raw windows.callstack
-vol -p /path/to/stackhunter/plugins -f memory.raw windows.callstack --pid 4242
+
+# One process, including its kernel-mode stacks
+vol -p /path/to/stackhunter/plugins -f memory.raw windows.callstack \
+    --pid 4242 --kernel-stacks
+
+# Hunt for stack-based malware indicators
+vol -p /path/to/stackhunter/plugins -f memory.raw windows.stackhunt
 ```
 
-## Layout
+### Options
+
+| Option | Plugin | Description |
+|---|---|---|
+| `--pid` | both | Filter to specific process IDs |
+| `--max-frames` | both | Frames to unwind per thread (default 256) |
+| `--kernel-stacks` | `callstack` | Also walk each thread's kernel stack |
+| `--experimental` | `stackhunt` | Enable rules still being tuned (SH03) |
+
+## Example: a sleeping Cobalt Strike beacon
+
+From a public Windows 10 x64 sample, `windows.callstack --pid 14484`:
 
 ```
-plugins/windows/
-├── callstack.py          # windows.callstack
-└── stackhunter/          # shared engine, importable by other plugins
-    └── context.py        # starting register state (trap frames)
-docs/
-└── PLAN.md               # design, detections, validation and milestones
+TID    Mode  Frame  Rip             Module          Symbol                            Confidence
+14704  user  0      0x7fff828adb74  ntdll.dll       ntdll.dll!ZwDelayExecution+0x14   exact
+14704  user  1      0x7fff7ffc629e  KERNELBASE.dll  KERNELBASE.dll!SleepEx+0x9e       exact
+14704  user  2      0x12df42dce3b   UNKNOWN         0x12df42dce3b                     exact
+```
+
+The stack *is* the detection: shellcode called `Sleep()`, so the return address
+points back into the shellcode itself. `windows.stackhunt` reports it as SH01
+and SH02, and that address lands inside a region `malfind` independently flags.
+
+## Detections
+
+| ID | Rule | Catches |
+|---|---|---|
+| SH01 | Frame returns into executable private memory | Shellcode, reflective loading |
+| SH02 | Waiting thread with an executable private frame in its wait chain | Sleep-obfuscated beacons |
+| SH03 | Return address not preceded by a `call` | Stack spoofing (`--experimental`) |
+| SH04 | Kernel entry from outside ntdll/win32u | Direct and indirect syscalls |
+| SH05 | Stack does not reach the ntdll thread root | Truncation, thread hijacking |
+| SH06 | Thread start address in executable private memory | Injected threads |
+| SH07 | Frame executes code differing from the same module in other processes | Module stomping, patched code |
+
+Every rule requires **positive** evidence. Memory that cannot be read is never
+scored as suspicious -- a distinction that matters enormously on crash dumps,
+where most user memory is absent.
+
+## Validation
+
+| Image | Expected | Result |
+|---|---|---|
+| Windows 10 19041, raw (clean) | no findings | 0 HIGH |
+| Windows 10 x64 kernel crash dump (clean) | no findings | 0 HIGH |
+| Cobalt Strike process injection | detect | **SH01 + SH02 on the beacon thread** |
+| NimPlant v2 process injection | detect | **missed** (see PLAN.md) |
+
+Precision against `malfind` on the Cobalt Strike image:
+
+| | `malfind` | `windows.stackhunt` |
+|---|---|---|
+| Processes flagged | 4 | **1** |
+| Items to triage | 1273 regions | **2 findings** |
+| Noise | 220 .NET JIT regions, 163 EDR regions | none |
+
+Both find the beacon. One of them buries it.
+
+## How it works
+
+Windows x64 has no frame-pointer convention, so every non-leaf function
+publishes unwind data in the PE `.pdata`/`.xdata` sections. StackHunter locates
+the `RUNTIME_FUNCTION` for each instruction pointer and replays its
+`UNWIND_INFO` opcodes in reverse to recover the caller -- the same algorithm as
+`RtlVirtualUnwind`, applied to captured memory.
+
+Frames are reported with a confidence level:
+
+- **exact** -- recovered from unwind tables.
+- **heuristic** -- recovered by scanning the stack for call-preceded pointers
+  into loaded modules, used when `.pdata` is paged out.
+
+Function names come from each module's **export table**, read from the image in
+memory: no PDB downloads and no network access. A name is only claimed when the
+address is within a plausible distance of an export, so an unexported internal
+function reports as `module+0xoffset` rather than being mislabelled.
+
+## Limitations
+
+- **x64 only.** 32-bit and WoW64 stacks are not unwound.
+- Export-based symbols cover a module's public surface; private functions are
+  reported as `module+offset`.
+- SH03 is noisy pending frame-by-frame validation against WinDbg and is off by
+  default.
+- SH07 compares against other processes, so a module loaded in only one process
+  has no reference.
+- Detection rules that rest on "memory with no backing image" cannot see
+  techniques that execute from legitimately mapped files.
+
+## Tests
+
+The unwinder, PE parsing and detection rules are unit-tested against synthetic
+structures and need no memory image:
+
+```sh
+python tests/test_unwind.py
+python tests/test_detect.py
+python tests/test_pe.py
 ```
 
 ## License
 
-[Volatility Software License 1.0](LICENSE)
+[Volatility Software License 1.0](LICENSE), matching Volatility 3 itself.
