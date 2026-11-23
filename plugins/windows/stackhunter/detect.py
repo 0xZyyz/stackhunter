@@ -190,6 +190,41 @@ def modified_module_code(frames, code_differs):
             yield Finding("SH07", "HIGH", i, frame.rip, detail)
 
 
+# Highest user-mode address on x64 Windows (exclusive).
+USER_SPACE_LIMIT = 0x0000800000000000
+
+
+def vadless_execution(frames, has_vad, is_readable, call_preceded, module_name):
+    """SH08: a frame executes from memory that no VAD describes.
+
+    Every legitimate user-mode allocation - image, mapped file, heap, stack - is
+    recorded in a VAD, the kernel's own map of the address space. Code that is
+    readable through the page tables yet absent from the VAD tree has been
+    hidden from it: the VAD node was unlinked, or the original image was
+    replaced underneath the loader's records (process hollowing).
+
+    The PEB module list is user-mode data an attacker controls, so if it still
+    claims an image at that address the name is reported, never trusted. That
+    distinction is the whole rule: SH01 asks the PEB "is this an image?" and is
+    told yes; the VAD tree knows better.
+    """
+    for i, frame in enumerate(frames):
+        rip = frame.rip
+        if not 0 < rip < USER_SPACE_LIMIT:
+            continue
+        if has_vad(rip) or not is_readable(rip):
+            continue
+        # A genuine return target follows a CALL. This keeps values a walk can
+        # pop by mistake (0x48, stale data) from being reported as code.
+        if i > 0 and not call_preceded(rip):
+            continue
+        claimed = module_name(rip)
+        detail = "frame executes from memory no VAD describes"
+        if claimed:
+            detail += f" (PEB claims it is {claimed})"
+        yield Finding("SH08", "HIGH", i, rip, detail)
+
+
 def unbacked_start_address(start_address, is_image, is_unbacked_code):
     """SH06: the thread's start address is in private executable memory.
 
@@ -208,7 +243,7 @@ def unbacked_start_address(start_address, is_image, is_unbacked_code):
 
 def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
             call_preceded, module_name, include_experimental=False,
-            code_differs=None):
+            code_differs=None, has_vad=None, is_readable=None):
     """Run every rule for one thread and return the findings, highest first.
 
     ``include_experimental`` enables rules that are not yet quiet enough on a
@@ -234,6 +269,10 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))
     if code_differs is not None:
         findings += list(modified_module_code(frames, code_differs))
+    if has_vad is not None and is_readable is not None:
+        findings += list(
+            vadless_execution(frames, has_vad, is_readable, call_preceded, module_name)
+        )
     order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     findings.sort(key=lambda f: (order.get(f.severity, 9), f.rule, f.frame))
     return findings

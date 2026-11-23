@@ -207,6 +207,52 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
+### 2026-11-23: SH08, and three more "unobservable is not absent" fixes
+
+**SH08** - a frame executes from memory no VAD describes. Targets VAD unlinking
+and hollowing, and trusts the kernel's VAD tree over the PEB module list, which
+is user-mode data an attacker controls. First version fired 27 HIGH on attack2.
+All 27 were false positives.
+
+Root cause: **truncated VAD walks.** smartscreen 8112 had 86 VADs but only 11
+file-backed, and no ntdll at all - while explorer in the same image had ntdll's
+VAD where expected. svchost 3292 covered 94% of its modules but had lost five
+unrelated DLLs clustered at 0x7fff49...-0x7fff4e.... A VAD tree is an AVL tree
+keyed by address, so losing one subtree drops a contiguous band of neighbours.
+
+A coverage threshold (90%) let partial truncation straight through. Replaced
+with the rule the technique implies: **hiding means one thing is hidden.** SH08
+fires only when ntdll is in the VAD tree and at most one PEB module lacks a VAD.
+
+Worth stating in the write-up: upstream `windows.hollowprocesses` flags
+smartscreen 8112 as hollowed on exactly this artifact ("no VAD at the image
+base"). Control: it is silent on attack6. StackHunter suppresses it.
+
+**SH07** OneDrive `MSVCP140.dll` hits, assumed benign for two weeks, now proven
+false: OneDrive's bundled copy has SizeOfImage 0x8d000, identical to
+System32's, so `(name, size)` keying compared different files. References are
+now keyed on the full path; a module whose path is unreadable gets no verdict.
+
+**Process bug, caught by the tests.** A patch to `run_all`'s signature failed to
+apply while its body change did, so every thread raised NameError. Validation
+runs used `2>/dev/null`, which turned the crash into a plausible "0 findings" -
+the only tell was attack6 losing a beacon detection it had before. Validation
+now checks stderr for tracebacks on every run.
+
+| | attack2 HIGH | attack6 |
+|---|---|---|
+| SH08 v1 | 27 FP | 0 |
+| + 90% coverage gate | 12 FP | 0 |
+| + one-missing-module gate | 0 | 0 |
+| SH07 path keying | 8 FP -> 0 | beacon unchanged |
+
+Positive control: SH07 still compares code after the change (27 sites on
+attack6), so the fix did not quietly disable the rule.
+
+The attack2 miss is still unexplained. Hypothesis, unproven: 13 processes there
+have truncated VAD trees against 3 in attack6, so the capture is heavily
+smeared, and the injected region may sit in a subtree the capture lost.
+
 ### 2026-11-06: FIRST TRUE POSITIVE - sleeping Cobalt Strike beacon
 
 Zenodo attack6 (`cobaltstrike_process_inj_Hard`), Windows 10 x64 raw image.

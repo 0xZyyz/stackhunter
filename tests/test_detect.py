@@ -191,6 +191,70 @@ def test_sh07_silent_when_code_matches():
     assert list(detect.modified_module_code([frame(NTDLL)], never)) == []
 
 
+HIDDEN = 0x7FF64CEB7D21   # mapped and executing, but absent from the VAD tree
+
+
+def _no_vad_at_hidden(addr):
+    return addr != HIDDEN
+
+
+def _readable(addr):
+    return addr > 0x10000
+
+
+def _claims_smartscreen(addr):
+    return "smartscreen.exe" if addr == HIDDEN else None
+
+
+def test_sh08_flags_execution_from_vadless_memory():
+    """The attack2 hollowing: the PEB claims an image the VAD tree never saw."""
+    frames = [frame(NTDLL), frame(HIDDEN)]
+    hits = list(detect.vadless_execution(
+        frames, _no_vad_at_hidden, _readable, always_call, _claims_smartscreen))
+    assert len(hits) == 1
+    assert hits[0].rule == "SH08" and hits[0].address == HIDDEN
+    assert "smartscreen.exe" in hits[0].detail   # reported, not trusted
+
+
+def test_sh08_silent_when_vad_exists():
+    def every_address_has_vad(_addr):
+        return True
+
+    frames = [frame(NTDLL), frame(HIDDEN)]
+    assert list(detect.vadless_execution(
+        frames, every_address_has_vad, _readable, always_call, module_name)) == []
+
+
+def test_sh08_ignores_unreadable_garbage_frames():
+    """Regression: a walk can pop 0x48. No VAD covers it, but it is not code.
+
+    Only the garbage address lacks a VAD, so this isolates the case it names:
+    0x48 must be skipped for being unreadable, not reported as hidden code.
+    """
+    def vads_except_garbage(addr):
+        return addr != 0x48
+
+    frames = [frame(NTDLL), frame(0x48)]
+    assert list(detect.vadless_execution(
+        frames, vads_except_garbage, _readable, always_call, module_name)) == []
+
+
+def test_sh08_requires_call_preceded_return_target():
+    frames = [frame(NTDLL), frame(HIDDEN)]
+    assert list(detect.vadless_execution(
+        frames, _no_vad_at_hidden, _readable, never_call, _claims_smartscreen)) == []
+
+
+def test_sh08_ignores_kernel_addresses():
+    """Kernel memory is never in a process VAD tree; that is not an anomaly."""
+    def no_vads(_addr):
+        return False
+
+    kernel = frame(0xFFFFF8064E805AB6)
+    assert list(detect.vadless_execution(
+        [kernel], no_vads, _readable, always_call, module_name)) == []
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

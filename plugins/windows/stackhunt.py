@@ -22,7 +22,12 @@ THREAD_STATE_WAITING = 5
 # Cross-process code comparison (SH07).
 CODE_SAMPLE_BYTES = 32   # enough to catch a stomped body, cheap to read
 REF_PROCESS_LIMIT = 6    # reference copies kept per module name
-MIN_AGREEING_REFS = 2    # a lone reference could itself be the stomped one
+MIN_AGREEING_REFS = 2
+
+# SH08 only trusts the VAD tree when it covers ntdll and at most this many
+# PEB-listed modules lack a VAD. More than that is a truncated walk, and a
+# missing VAD is a gap in what we could see, not evidence of hidden code.
+MAX_MODULES_WITHOUT_VAD = 1    # a lone reference could itself be the stomped one
 
 
 class _Ranges:
@@ -50,6 +55,9 @@ class _ProcContext:
         self.module_count = 0
         self.modules = _Ranges([])
         self.vads = _Ranges([])
+        self.vad_coverage = 0.0
+        self.ntdll_in_vads = False
+        self.modules_without_vad = 0
         try:
             layer_name = proc.add_process_layer()
         except exceptions.InvalidAddressException:
@@ -59,6 +67,8 @@ class _ProcContext:
         self.module_count = len(module_entries)
         self.modules = _Ranges(module_entries)
         self.vads = _Ranges(self._vad_ranges(context, kernel_name, proc))
+        (self.vad_coverage, self.ntdll_in_vads,
+         self.modules_without_vad) = self._vad_coverage(module_entries)
         self.ok = True
 
     @staticmethod
@@ -85,7 +95,11 @@ class _ProcContext:
                 name = mod.BaseDllName.get_string() or None
             except (exceptions.InvalidAddressException, ValueError, AttributeError):
                 name = None
-            out.append((base, base + size - 1, (base, name, size)))
+            try:
+                path = mod.FullDllName.get_string() or None
+            except (exceptions.InvalidAddressException, ValueError, AttributeError):
+                path = None
+            out.append((base, base + size - 1, (base, name, size, path)))
         return out
 
     @staticmethod
@@ -157,6 +171,10 @@ class _ProcContext:
     def is_image(self, addr):
         return self.modules.find(addr) is not None
 
+    def module_path(self, addr):
+        hit = self.modules.find(addr)
+        return hit[3] if hit else None
+
     def module_size(self, addr):
         hit = self.modules.find(addr)
         return hit[2] if hit else None
@@ -164,6 +182,46 @@ class _ProcContext:
     def is_executable(self, addr):
         hit = self.vads.find(addr)
         return bool(hit) and hit[1]
+
+    def _vad_coverage(self, module_entries):
+        """Fraction of PEB-listed modules whose base a VAD actually covers.
+
+        VAD walks can come back truncated - a subtree lost to an unreadable
+        pool page or capture smear - and a truncated tree reports "no VAD" for
+        memory that is perfectly ordinary. ntdll is mapped into every user
+        process, so its absence is the clearest sign the tree is incomplete.
+        """
+        if not module_entries:
+            return 0.0, False, 0
+        covered, ntdll, missing = 0, False, 0
+        for _start, _end, (base, name, _size, _path) in module_entries:
+            if self.vads.find(base) is not None:
+                covered += 1
+                if name and name.lower() == "ntdll.dll":
+                    ntdll = True
+            else:
+                missing += 1
+        return covered / len(module_entries), ntdll, missing
+
+    @property
+    def vad_tree_trustworthy(self):
+        """True when "no VAD here" can be read as evidence, not a gap.
+
+        Hiding means one thing is hidden. A VAD tree is an AVL tree keyed by
+        address, so losing a subtree drops a whole band of unrelated modules at
+        once - svchost 3292 in the NimPlant image lost five neighbouring DLLs
+        that way while still covering 94% of its modules. Any percentage
+        threshold lets that through. So: ntdll must be present, and at most one
+        PEB module may lack a VAD.
+        """
+        return self.ntdll_in_vads and self.modules_without_vad <= MAX_MODULES_WITHOUT_VAD
+
+    def has_vad(self, addr):
+        """True when the kernel's VAD tree records this address at all."""
+        return self.vads.find(addr) is not None
+
+    def is_readable(self, addr):
+        return self.read_mem(addr, 1) is not None
 
     def is_unbacked_code(self, addr):
         """Committed, executable and not backed by a mapped file."""
@@ -244,16 +302,16 @@ class StackHunt(interfaces.plugins.PluginInterface):
             for mod in mods:
                 try:
                     base = int(mod.DllBase)
-                    size = int(mod.SizeOfImage)
-                    name = mod.BaseDllName.get_string()
+                    path = mod.FullDllName.get_string()
                 except (exceptions.InvalidAddressException, ValueError, AttributeError):
                     continue
-                if not base or not name or not size:
+                if not base or not path:
                     continue
-                # Key on size as well as name: applications ship their own
-                # builds of common runtimes (OneDrive's MSVCP140.dll), and
-                # comparing different binaries guarantees a false positive.
-                copies = index.setdefault((name.lower(), size), [])
+                # Two mappings are the same binary only if they come from the
+                # same file. Name and size are not enough: OneDrive ships its own
+                # MSVCP140.dll with exactly the SizeOfImage of System32's copy,
+                # and comparing them produced 8 false positives.
+                copies = index.setdefault(path.lower(), [])
                 if len(copies) < REF_PROCESS_LIMIT:
                     copies.append((pid, base, layer_name))
         vollog.debug(f"module reference index: {len(index)} distinct modules")
@@ -276,11 +334,13 @@ class StackHunt(interfaces.plugins.PluginInterface):
             name = pc.module_name(addr)
             if base is None or not name:
                 return None
-            size = pc.module_size(addr)
-            if size is None:
+            path = pc.module_path(addr)
+            if not path:
+                # Cannot prove the references are the same binary, so make no
+                # claim rather than compare against something else.
                 return None
             rva = addr - base
-            key = (name.lower(), size, rva)
+            key = (path.lower(), rva)
             if key in cache:
                 return cache[key]
 
@@ -299,7 +359,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 return None
 
             votes = {}
-            for ref_pid, ref_base, ref_layer in index.get((name.lower(), size), []):
+            for ref_pid, ref_base, ref_layer in index.get(path.lower(), []):
                 if ref_pid == pid:
                     continue
                 try:
@@ -363,6 +423,11 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 )
                 continue
             code_differs = self._make_code_differs(module_index, pid, pc)
+            if not pc.vad_tree_trustworthy:
+                vollog.debug(
+                    f"pid {pid}: VAD tree incomplete ({pc.modules_without_vad} "
+                    f"modules without a VAD, ntdll={pc.ntdll_in_vads}); SH08 disabled"
+                )
 
             for thread in threads.Threads.list_threads(
                 self.context, kernel_name, proc
@@ -403,6 +468,8 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     pc.module_name,
                     include_experimental=self.config.get("experimental", False),
                     code_differs=code_differs,
+                    has_vad=pc.has_vad if pc.vad_tree_trustworthy else None,
+                    is_readable=pc.is_readable,
                 )
                 for finding in findings:
                     yield (

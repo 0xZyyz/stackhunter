@@ -74,6 +74,7 @@ and SH02, and that address lands inside a region `malfind` independently flags.
 | SH05 | Stack does not reach the ntdll thread root | Truncation, thread hijacking |
 | SH06 | Thread start address in executable private memory | Injected threads |
 | SH07 | Frame executes code differing from the same module in other processes | Module stomping, patched code |
+| SH08 | Frame executes from memory no VAD describes | VAD unlinking, process hollowing |
 
 Every rule requires **positive** evidence. Memory that cannot be read is never
 scored as suspicious -- a distinction that matters enormously on crash dumps,
@@ -97,6 +98,12 @@ Precision against `malfind` on the Cobalt Strike image:
 | Noise | 220 .NET JIT regions, 163 EDR regions | none |
 
 Both find the beacon. One of them buries it.
+
+On the NimPlant image, upstream `windows.hollowprocesses` reports smartscreen as
+hollowed because its VAD tree has no entry at the image base. That tree is
+truncated -- it is also missing ntdll -- so the signal is a capture artifact.
+StackHunter checks that the VAD tree is complete before treating a missing VAD
+as evidence, and stays silent.
 
 ## How it works
 
