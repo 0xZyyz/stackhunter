@@ -412,6 +412,49 @@ def test_sh05_silent_when_walk_ended_on_capture_gap():
     assert len(list(detect.truncated_stack([frame(IMAGE)], kernel32))) == 1
 
 
+def test_sh04_silent_when_kernel_entry_was_not_a_syscall():
+    """Regression: attack1 SkypeApp waited on a page fault taken inside
+    chakra.dll. Frame 0 was not a syscall return site, so not a direct syscall."""
+    def chakra(_addr):
+        return "chakra.dll"
+
+    def no_syscall(_addr):
+        return False
+
+    def syscall(_addr):
+        return True
+
+    frames = [frame(NTDLL)]
+    assert list(detect.foreign_syscall(frames, True, is_image, is_unbacked_code,
+                                       chakra, no_syscall)) == []
+    hits = list(detect.foreign_syscall(frames, True, is_image, is_unbacked_code,
+                                       chakra, syscall))
+    assert len(hits) == 1 and hits[0].rule == "SH04"
+
+
+def test_sh01_jit_frame_reached_through_runtime_is_medium():
+    """Regression: MasonRAT's sleeping .NET thread returned into JIT code whose
+    callee was mscorlib.ni.dll. Any .NET app looks like that, so not HIGH."""
+    def names(addr):
+        return "mscorlib.ni.dll" if addr == IMAGE + 0x3000 else module_name(addr)
+
+    frames = [frame(NTDLL), frame(IMAGE + 0x3000), frame(PRIVATE)]
+    hits = list(detect.unbacked_frames(frames, is_image, is_unbacked_code,
+                                       always_call, in_own_stack, names))
+    assert len(hits) == 1 and hits[0].severity == "MEDIUM"
+
+
+def test_sh01_shellcode_calling_os_directly_stays_high():
+    """The Cobalt Strike beacon's private frame called KERNELBASE!SleepEx."""
+    def names(addr):
+        return "KERNELBASE.dll" if addr == IMAGE + 0x3000 else module_name(addr)
+
+    frames = [frame(NTDLL), frame(IMAGE + 0x3000), frame(PRIVATE)]
+    hits = list(detect.unbacked_frames(frames, is_image, is_unbacked_code,
+                                       always_call, in_own_stack, names))
+    assert len(hits) == 1 and hits[0].severity == "HIGH"
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

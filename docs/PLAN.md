@@ -207,6 +207,31 @@ Lesson worth stating in the write-up: a detection plugin must distinguish
 "I looked and found nothing" from "I could not look". Conflating them turns
 every incomplete dump into a wall of false positives.
 
+### 2026-11-25: samples 4-6 (AsyncRAT, attack1, MasonRAT) - precision work
+
+All three are out of StackHunter's scope (no code injection), which made them
+an excellent false-positive test. Each first run raised HIGH findings; every
+one traced to a state StackHunter had misread, and every fix replaced an
+inference with something the system actually records:
+
+| Image | First run | Cause | Fix | Now |
+|---|---|---|---|---|
+| AsyncRAT | 17 HIGH | 32-bit ntdll compared with 64-bit ntdll (WoW64 redirection gives both the SYSTEM32 path) | SH07 references keyed on (path, **base**) | 0 |
+| | | corrupt name strings ('㼮噁䅃…') used as module names | names must look like names, from every source incl. the cross-process index | |
+| | | smeared thread lists: TIDs 268/2352 under three processes, System's threads under the RAT | skip threads whose `Cid.UniqueProcess` is another process (670 skipped) | |
+| attack1 | 1 HIGH | SkypeApp waiting on a page fault inside chakra.dll read as a foreign syscall | SH04 requires frame 0 to follow a `syscall`/`int 2e` instruction | 0 |
+| MasonRAT | 5 HIGH | .NET JIT code in private memory (the RAT *is* a .NET app) | private frames reached through the .NET runtime are MEDIUM "likely JIT" | 0 HIGH, 5 MEDIUM on the RAT |
+
+AsyncRAT (`AppData\Roaming\chrome.exe`, `GoogleUpdate.exe`) and MasonRAT
+(`AppData\LocalLow\Microsoft\7zFM.exe`) hide by name and path; a path check
+finds both in one line. StackHunter's MEDIUM on MasonRAT is honest about what
+it is: right process, but evidence any .NET app would show.
+
+The deleted samples (attack6, attack2, attack3) could not be re-run after these
+fixes. By construction their HIGH hits survive - each private frame's callee is
+KERNELBASE or ntdll, not the .NET runtime - but that is an argument, not a
+measurement.
+
 ### 2026-11-24: third sample (Cobalt Strike beacon stage) - 3 of 3 with --experimental
 
 Zenodo attack3. First default run: 25 HIGH, all false, all on system DLLs, and

@@ -139,7 +139,7 @@ class _ProcContext:
             # unbacked and fire SH01/SH04 on every thread that touches it, so
             # keep the range and leave the name unknown.
             try:
-                name = mod.BaseDllName.get_string() or None
+                name = images.plausible_name(mod.BaseDllName.get_string())
             except (exceptions.InvalidAddressException, ValueError, AttributeError):
                 name = None
             try:
@@ -404,6 +404,10 @@ class _ProcContext:
         backed, executable, _protection = hit
         return executable and not backed
 
+    def syscall_preceded(self, addr):
+        """True if ``addr`` follows a syscall (0F 05) or int 2e (CD 2E)."""
+        return self.read_mem(addr - 2, 2) in (b"\x0f\x05", b"\xcd\x2e")
+
     def call_preceded(self, addr):
         return unwind._call_preceded(self.read_mem, addr)
 
@@ -489,9 +493,14 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     continue
                 if not base or not path:
                     continue
+                # Validate here too: this index lends names to other processes,
+                # so one corrupt string would be copied into every process.
+                good_name = images.plausible_name(path)
                 entry = image_index.setdefault(base, {
-                    "name": path.rsplit("\\", 1)[-1], "path": path, "size": size,
-                    "good": [], "other": []})
+                    "name": good_name, "path": path if good_name else None,
+                    "size": size, "good": [], "other": []})
+                if entry["name"] is None and good_name:
+                    entry["name"], entry["path"] = good_name, path
                 try:
                     readable = layer.read(base, 2) == b"MZ"
                 except exceptions.InvalidAddressException:
@@ -501,7 +510,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 # same file. Name and size are not enough: OneDrive ships its own
                 # MSVCP140.dll with exactly the SizeOfImage of System32's copy,
                 # and comparing them produced 8 false positives.
-                copies = index.setdefault(path.lower(), [])
+                copies = index.setdefault((path.lower(), base), [])
                 if len(copies) < REF_PROCESS_LIMIT:
                     copies.append((pid, base, layer_name))
         vollog.debug(f"module reference index: {len(index)} distinct modules")
@@ -552,7 +561,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 return None
 
             votes = {}
-            for ref_pid, ref_base, ref_layer in index.get(path.lower(), []):
+            for ref_pid, ref_base, ref_layer in index.get((path.lower(), base), []):
                 if ref_pid == pid:
                     continue
                 try:
@@ -697,7 +706,15 @@ class StackHunt(interfaces.plugins.PluginInterface):
                 try:
                     tid = int(thread.Cid.UniqueThread)
                     state = int(thread.Tcb.State)
+                    owner = int(thread.Cid.UniqueProcess)
                 except exceptions.InvalidAddressException:
+                    continue
+                if owner != pid:
+                    # A smeared thread list handed us another process's thread
+                    # (the AsyncRAT image lists TIDs 268 and 2352 under three
+                    # processes). Judging it against this process's memory
+                    # produces findings about the wrong process.
+                    vollog.debug(f"pid {pid}: skipping tid {tid}, owned by pid {owner}")
                     continue
                 # APCs are checked before the stack: a thread parked with
                 # Foliage-style APCs may have no user context worth walking.
@@ -744,6 +761,7 @@ class StackHunt(interfaces.plugins.PluginInterface):
                     has_vad=pc.has_vad if pc.vad_tree_trustworthy else None,
                     in_own_stack=pc.in_own_stack,
                     is_readable=pc.is_readable,
+                    syscall_preceded=pc.syscall_preceded,
                     call_site_mismatch=call_site_mismatch,
                     walk_gap=pc.walk_ended_on_gap(frames),
                     walk_complete=(pc.module_name(frames[-1].rip) or "").lower() == "ntdll.dll",

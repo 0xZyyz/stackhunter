@@ -46,6 +46,28 @@ THREAD_ROOT_MODULE = "ntdll.dll"
 MANAGED_MODULES = frozenset({"clr.dll", "coreclr.dll", "mscorwks.dll"})
 
 
+# Modules of the .NET runtime. JIT-compiled code lives in private memory and is
+# reached *through* these; injected shellcode calls the OS directly.
+_RUNTIME_MODULES = frozenset({
+    "clr.dll", "coreclr.dll", "clrjit.dll", "mscorwks.dll", "mscoreei.dll",
+    "mscorlib.ni.dll", "system.private.corelib.dll",
+})
+
+
+def _callee_is_managed_runtime(frames, i, module_name):
+    """True when frame i's callee (frame i-1) is .NET runtime or NGEN code.
+
+    MasonRAT (a .NET RAT masquerading as 7zFM.exe) slept in JIT code whose
+    callee was mscorlib.ni.dll; the Cobalt Strike beacon's private frame called
+    KERNELBASE!SleepEx directly. Same shape in private memory, different
+    caller-callee relationship - and any legitimate .NET app shows the first.
+    """
+    if module_name is None or i == 0:
+        return False
+    name = (module_name(frames[i - 1].rip) or "").lower()
+    return name in _RUNTIME_MODULES or name.endswith(".ni.dll")
+
+
 def _returns_into_private(frame, is_image, is_unbacked_code, call_preceded,
                           in_own_stack):
     """True when a return frame lands in private memory as genuine code.
@@ -66,7 +88,7 @@ def _returns_into_private(frame, is_image, is_unbacked_code, call_preceded,
 
 
 def unbacked_frames(frames, is_image, is_unbacked_code, call_preceded,
-                    in_own_stack=None):
+                    in_own_stack=None, module_name=None):
     """SH01: a frame returns into private memory, not a mapped image.
 
     Legitimate return addresses live inside a mapped module. A return into a
@@ -84,14 +106,17 @@ def unbacked_frames(frames, is_image, is_unbacked_code, call_preceded,
             continue
         if _returns_into_private(frame, is_image, is_unbacked_code,
                                  call_preceded, in_own_stack):
-            yield Finding(
-                "SH01", "HIGH", i, frame.rip,
-                "return target is private memory, not a mapped image",
-            )
+            if _callee_is_managed_runtime(frames, i, module_name):
+                yield Finding("SH01", "MEDIUM", i, frame.rip,
+                              "return target is private memory reached through the "
+                              ".NET runtime - likely JIT code, triage")
+            else:
+                yield Finding("SH01", "HIGH", i, frame.rip,
+                              "return target is private memory, not a mapped image")
 
 
 def sleeping_with_unbacked(frames, waiting, is_image, is_unbacked_code,
-                           call_preceded, in_own_stack=None):
+                           call_preceded, in_own_stack=None, module_name=None):
     """SH02: a waiting thread whose chain passes through private code.
 
     A thread parked in a wait while part of its stack returns into private
@@ -106,10 +131,13 @@ def sleeping_with_unbacked(frames, waiting, is_image, is_unbacked_code,
             continue
         if _returns_into_private(frame, is_image, is_unbacked_code,
                                  call_preceded, in_own_stack):
-            yield Finding(
-                "SH02", "HIGH", i, frame.rip,
-                "waiting thread with a private-memory frame in its wait chain",
-            )
+            if _callee_is_managed_runtime(frames, i, module_name):
+                yield Finding("SH02", "MEDIUM", i, frame.rip,
+                              "waiting thread whose private-memory frame is reached "
+                              "through the .NET runtime - likely JIT code, triage")
+            else:
+                yield Finding("SH02", "HIGH", i, frame.rip,
+                              "waiting thread with a private-memory frame in its wait chain")
             return
 
 
@@ -142,7 +170,8 @@ def non_call_returns(frames, is_image, call_preceded, module_name):
             )
 
 
-def foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name):
+def foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name,
+                    syscall_preceded=None):
     """SH04: kernel entry from outside ntdll/win32u.
 
     For a thread blocked in a wait, the saved user RIP is the instruction after
@@ -152,6 +181,12 @@ def foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name):
     if not frames or not waiting:
         return
     rip = frames[0].rip
+    if syscall_preceded is not None and not syscall_preceded(rip):
+        # The thread entered the kernel some other way - typically a page fault
+        # it is now waiting on. attack1: SkypeApp waited with frame 0 inside
+        # chakra.dll, which read as a "foreign syscall" until checked: a real
+        # syscall return site always follows a syscall (0F 05) instruction.
+        return
     name = module_name(rip)
     if name is None:
         # The address resolved to no named module. That is not itself
@@ -385,7 +420,7 @@ def raw_stack_returns(values, waiting, walk_complete, is_image, is_unbacked_code
 
 def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
             call_preceded, module_name, include_experimental=False,
-            code_differs=None, has_vad=None, is_readable=None,
+            code_differs=None, has_vad=None, is_readable=None, syscall_preceded=None,
             in_own_stack=None, call_site_mismatch=None,
             walk_gap=False, walk_complete=True, raw_stack=None):
     """Run every rule for one thread and return the findings, highest first.
@@ -396,12 +431,12 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
     findings = []
     findings += list(
         unbacked_frames(frames, is_image, is_unbacked_code, call_preceded,
-                        in_own_stack)
+                        in_own_stack, module_name)
     )
     findings += list(
         sleeping_with_unbacked(
             frames, waiting, is_image, is_unbacked_code, call_preceded,
-            in_own_stack,
+            in_own_stack, module_name,
         )
     )
     if include_experimental:
@@ -409,7 +444,8 @@ def run_all(frames, waiting, start_address, is_image, is_unbacked_code,
             non_call_returns(frames, is_image, call_preceded, module_name)
         )
     findings += list(
-        foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name)
+        foreign_syscall(frames, waiting, is_image, is_unbacked_code, module_name,
+                        syscall_preceded)
     )
     findings += list(truncated_stack(frames, module_name, walk_gap=walk_gap))
     findings += list(unbacked_start_address(start_address, is_image, is_unbacked_code))

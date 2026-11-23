@@ -20,8 +20,25 @@ try:  # package import inside Volatility; flat import in the unit tests
 except ImportError:  # pragma: no cover
     import pe
 
+import re
 
 IMAGE_SUFFIXES = (".dll", ".exe", ".sys", ".drv", ".ocx", ".cpl", ".mui")
+
+_PLAUSIBLE = re.compile(r"^[A-Za-z0-9_.$~+\- ]{1,64}\.[A-Za-z0-9]{1,4}$")
+
+
+def plausible_name(name):
+    """A module base name that looks like one, or None.
+
+    Smeared captures return corrupt strings (the AsyncRAT image named win32u
+    '㼮噁䅃獭䵩摯汵䁥@'); used as a module name that made SH04 report "kernel entry
+    from <garbage>, not ntdll/win32u". A name that does not look like a module
+    name is treated as unknown.
+    """
+    if not name:
+        return None
+    base = name.rsplit("\\", 1)[-1]
+    return base if _PLAUSIBLE.match(base) else None
 
 
 def mapped_images(proc, read_mem):
@@ -49,11 +66,13 @@ def mapped_images(proc, read_mem):
         # header page is often simply not in the capture: in attack3's
         # powershell 7300 no image header was readable at all, ntdll included,
         # while every VAD still named its file.
+        if path and not plausible_name(path):
+            path = None  # corrupt string, not a path
         has_header = read_mem(start, 2) == b"MZ"
         named_image = bool(path) and path.lower().endswith(IMAGE_SUFFIXES)
         if not (has_header or named_image):
             continue
-        name = path.rsplit("\\", 1)[-1] if path else pe.image_name(read_mem, start)
+        name = plausible_name(path) if path else plausible_name(pe.image_name(read_mem, start))
         out.append((start, end, name, path))
     return out
 

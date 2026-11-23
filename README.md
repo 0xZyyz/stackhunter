@@ -114,6 +114,9 @@ where most user memory is absent.
 | Cobalt Strike process injection | detect | **SH01 + SH02 on the beacon thread** |
 | NimPlant v2 process injection | detect | **SH01 + SH02 + SH06 in both injected processes** |
 | Cobalt Strike beacon stage | detect | **SH12 with `--experimental`**; default rules miss it (see below) |
+| MasonRAT (.NET, masquerading as 7zFM.exe) | out of scope | MEDIUM on the RAT process: JIT code, would look the same in any .NET app |
+| AsyncRAT (32-bit .NET, masquerading as chrome.exe) | out of scope | 0 findings |
+| Unknown (abuse of built-in tools) | out of scope | 0 findings |
 
 Precision against `malfind` on the Cobalt Strike image:
 
@@ -173,6 +176,16 @@ function reports as `module+0xoffset` rather than being mislabelled.
   the thread sleeps in SleepEx, and SleepEx's unwind record is not in the
   capture in *any* process, so no exact unwind can step past it. The beacon's
   return address sits two slots up the stack; SH12 reads it there.
+- Scope: StackHunter finds *code running from private memory* - injected
+  shellcode, reflective loaders, sleeping beacons. Standalone RATs that hide by
+  name and path (AsyncRAT as `AppData\Roaming\chrome.exe`, MasonRAT as
+  `AppData\LocalLow\Microsoft\7zFM.exe`) run from their own file and are a job
+  for path/masquerade checks, not stack analysis.
+- .NET JIT code also lives in private memory. When a private frame is reached
+  through the .NET runtime (its callee is clr.dll, mscorlib.ni.dll, ...) it is
+  reported MEDIUM "likely JIT, triage"; shellcode that calls the OS directly
+  stays HIGH.
+- 32-bit (WoW64) stacks are not unwound.
 - SH03, SH09 and SH12 are off by default. SH09 validates each call site against the
   frame above it; on two Windows 10 captures it still reports 6 false
   positives, most on the frame just above a system call. Live captures are
