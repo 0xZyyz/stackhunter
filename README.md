@@ -25,7 +25,8 @@ separates a beacon from a JIT compiler.
 
 ## Usage
 
-Requires Volatility 3 >= 2.28.2 and an **x64** Windows memory image.
+Requires Volatility 3 >= 2.28.2 (tested on 2.28.2, the latest release) and an
+**x64** Windows memory image. Volatility 2 is not supported.
 
 ```sh
 # Full call stacks for every thread
@@ -203,13 +204,18 @@ function reports as `module+0xoffset` rather than being mislabelled.
 
 ## Tests
 
-The unwinder, PE parsing and detection rules are unit-tested against synthetic
-structures and need no memory image:
+75 unit tests cover the unwinder, PE parsing, call-site validation, sleep-mask
+artifacts, VAD-based image discovery and every detection rule. They run against
+synthetic structures (hand-built PE headers, unwind tables and x64 machine
+code) and need no memory image:
 
 ```sh
-python tests/test_unwind.py
-python tests/test_detect.py
-python tests/test_pe.py
+python tests/test_unwind.py      # x64 .pdata / UNWIND_INFO unwinder
+python tests/test_pe.py          # export tables, image names
+python tests/test_callsite.py    # SH09 call-site validation (real x64 code)
+python tests/test_sleepmask.py   # SH10 staged CONTEXT parsing
+python tests/test_images.py      # images recovered from the VAD tree
+python tests/test_detect.py      # SH01-SH12 rules
 ```
 
 ## License
