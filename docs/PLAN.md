@@ -232,6 +232,34 @@ fixes. By construction their HIGH hits survive - each private frame's callee is
 KERNELBASE or ntdll, not the .NET runtime - but that is an argument, not a
 measurement.
 
+### 2026-11-27: final-build re-verification - all six Zenodo images
+
+The argument above is now a measurement. All three deleted samples were
+re-downloaded (size and MD5 checked against the Zenodo record) and run with the
+final build, stderr checked on every run: 0 tracebacks, 0 deprecation warnings.
+
+| Image | Default | --experimental | Notes |
+|---|---|---|---|
+| attack6 CS injection | SH01+SH02 HIGH, powershell 14484 tid 14704 @ 0x12df42dce3b | not re-run | only HIGH rows on the image |
+| attack2 NimPlant | SH01+SH02+SH06 HIGH on explorer 5832 tid 2868 @ 0x80509f9 (start 0x8050000) and msedge 2684 tid 7880 @ 0x2772f7c09f9 (start 0x2772f7c0000) | same + 1 SH09 FP (WmiPrvSE 4240) | only HIGH rows on the image; SH06 now also fires |
+| attack3 CS beacon stage | 0 HIGH, 1 SH05 MEDIUM | SH12 MEDIUM x3 on powershell 7300 tid 668: rsp+0x20/0xa0/0x190 -> region +0x19774/+0xce3b/+0x1fac6 | same offsets as attack6: same beacon build |
+| AsyncRAT | 0 HIGH | 0 HIGH | |
+| MasonRAT | 0 HIGH, MEDIUM on 7zFM.exe | not re-run | |
+| attack1 | 0 findings | not re-run | |
+
+NimPlant's full user stack now reaches the thread root:
+`ZwDelayExecution -> SleepEx -> (ntdll, heuristic) -> 0x80509f9 -> BaseThreadInitThunk -> RtlUserThreadStart`.
+
+Zero false HIGH under default rules on all six images. True-positive rate on
+injected implants: 3 of 3 (2 by default, the beacon stage with
+`--experimental`).
+
+Observed while re-running attack3: `windows.callstack` does not use the
+cross-process image borrowing that `stackhunt` has, so on this damaged capture
+it stops after 2 frames and shows frame 0 as `ntdll.dll+0x9db74`, while
+`stackhunt` resolves KERNELBASE and reaches SleepEx's RUNTIME_FUNCTION.
+Candidate improvement: share `_ProcContext.read_mem` with `callstack`.
+
 ### 2026-11-24: third sample (Cobalt Strike beacon stage) - 3 of 3 with --experimental
 
 Zenodo attack3. First default run: 25 HIGH, all false, all on system DLLs, and
